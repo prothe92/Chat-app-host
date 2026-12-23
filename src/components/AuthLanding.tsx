@@ -2,15 +2,16 @@ import { useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   ArrowRight,
-  Globe,
+  HardDrive,
   Headphones,
-  MessageSquare,
+  Link2,
   Moon,
   Sun,
 } from 'lucide-react';
 import { VALIDATION } from '../lib/validation';
 
 interface AuthLandingProps {
+  initialName: string;
   authError: string | null;
   darkMode: boolean;
   onToggleTheme: () => void;
@@ -18,12 +19,13 @@ interface AuthLandingProps {
 }
 
 export function AuthLanding({
+  initialName,
   authError,
   darkMode,
   onToggleTheme,
   onJoin,
 }: AuthLandingProps) {
-  const [name, setName] = useState('');
+  const [name, setName] = useState(initialName);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -43,19 +45,19 @@ export function AuthLanding({
             href="#voice"
             className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
           >
-            Voice Rooms
+            Voice
           </a>
           <a
-            href="#text"
+            href="#pairing"
             className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
           >
-            Public Chat
+            Direct Pairing
           </a>
           <a
-            href="#static"
+            href="#self-contained"
             className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
           >
-            Static Hosting
+            Self-Contained
           </a>
         </nav>
 
@@ -72,7 +74,7 @@ export function AuthLanding({
             href="#join-name-input"
             className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium transition-colors whitespace-nowrap shrink-0"
           >
-            Enter chat
+            Open chat
           </a>
         </div>
       </header>
@@ -80,16 +82,16 @@ export function AuthLanding({
       <main className="flex-1 w-full max-w-6xl mx-auto px-6 py-16 md:py-24 flex flex-col justify-center gap-16">
         <div className="max-w-2xl space-y-6">
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Public messaging · Direct WebRTC voice · No account needed
+            Self-contained HTML · No external services · Direct WebRTC voice
           </p>
           <h1
             className="font-display font-bold tracking-tight text-slate-950 dark:text-white leading-[1.08]"
             style={{ fontSize: 'clamp(2.25rem, 4.5vw, 3.5rem)', textWrap: 'balance' }}
           >
-            Talk and type together from any static host.
+            Type a name and talk straight from one HTML file.
           </h1>
           <p className="text-base md:text-lg text-slate-600 dark:text-slate-400 leading-relaxed max-w-xl">
-            Pick any display name and drop straight into live public text channels and peer-to-peer WebRTC microphone voice rooms. No sign-in popups, passwords, or custom backend server required.
+            Openline runs entirely by itself in your browser—no accounts, no external databases, and no login servers. Messages and voice sync live across open tabs and directly between devices using copy-paste WebRTC invite codes.
           </p>
 
           <form onSubmit={handleSubmit} className="pt-2 space-y-3 max-w-md">
@@ -97,7 +99,7 @@ export function AuthLanding({
               htmlFor="join-name-input"
               className="block text-xs font-medium text-slate-600 dark:text-slate-400"
             >
-              Choose a display name
+              Your display name
             </label>
             <div className="flex flex-col sm:flex-row gap-2.5">
               <input
@@ -126,7 +128,7 @@ export function AuthLanding({
               </div>
             )}
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Saved only in this browser so you can change your name anytime.
+              Stored locally on this device only. Nothing is sent to third-party servers.
             </p>
           </form>
         </div>
@@ -135,30 +137,30 @@ export function AuthLanding({
           <div id="voice" className="space-y-2.5">
             <Headphones className="w-5 h-5 text-blue-600 dark:text-blue-400" />
             <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-              Peer-to-peer VoIP voice
+              Live WebRTC voice
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              Streams microphone audio directly between browsers over WebRTC with echo cancellation, mute, deafen, push-to-talk, and per-speaker volume controls.
+              Talk directly with your microphone using mute, deafen, push-to-talk (hold Space), speaking indicators, input device selection, and per-speaker volume.
             </p>
           </div>
 
-          <div id="text" className="space-y-2.5">
-            <MessageSquare className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+          <div id="pairing" className="space-y-2.5">
+            <Link2 className="w-5 h-5 text-blue-600 dark:text-blue-400" />
             <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-              Real-time public channels
+              Serverless peer pairing
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              Switch or create public rooms instantly with shareable hash URLs, live message sync, reply quotes, code blocks, and emoji reactions.
+              Multiple tabs sync automatically via BroadcastChannel. To talk with another device, exchange a compact WebRTC Offer and Answer code inside Connect Peer.
             </p>
           </div>
 
-          <div id="static" className="space-y-2.5">
-            <Globe className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+          <div id="self-contained" className="space-y-2.5">
+            <HardDrive className="w-5 h-5 text-blue-600 dark:text-blue-400" />
             <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-              Single-file static hosting
+              Zero external ties
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              Builds into one self-contained HTML file with zero login redirects—ready to drop straight onto GitHub Pages, Netlify, or Cloudflare Pages.
+              No Firebase, no external fonts, no OAuth popups, and no API keys. History lives in browser storage with one-click JSON export and import.
             </p>
           </div>
         </div>
@@ -166,7 +168,7 @@ export function AuthLanding({
 
       <footer className="w-full max-w-6xl mx-auto px-6 py-6 border-t border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
         <span>Openline</span>
-        <span>Name-only entry · Direct WebRTC audio · Single-file HTML</span>
+        <span>100% self-contained single HTML file</span>
       </footer>
     </div>
   );

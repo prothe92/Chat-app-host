@@ -14,20 +14,10 @@ export class ErrorBoundary extends Component<Props, State> {
   state: State = { hasError: false, message: '' };
 
   static getDerivedStateFromError(error: Error): State {
-    let message = 'Something went wrong while rendering the chat workspace.';
-    try {
-      const parsed = JSON.parse(error.message) as { error?: string; operationType?: string };
-      if (parsed?.error) {
-        if (parsed.error.includes('Quota exceeded')) {
-          message = 'Daily database quota has been reached. Please try again after midnight Pacific.';
-        } else {
-          message = `Sync error (${parsed.operationType ?? 'operation'}): ${parsed.error}`;
-        }
-      }
-    } catch {
-      if (error.message) message = error.message;
-    }
-    return { hasError: true, message };
+    return {
+      hasError: true,
+      message: error.message || 'Something went wrong while rendering Openline.',
+    };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
@@ -44,7 +34,7 @@ export class ErrorBoundary extends Component<Props, State> {
           <div className="flex items-center gap-3 text-rose-600 dark:text-rose-400">
             <AlertTriangle className="w-5 h-5 shrink-0" />
             <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-              Connection Interrupted
+              Something went wrong
             </h1>
           </div>
           <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed break-words">

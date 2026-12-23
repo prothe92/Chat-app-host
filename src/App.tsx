@@ -23,8 +23,8 @@ function getInitialDarkMode(): boolean {
 function OpenlineApp() {
   const [darkMode, setDarkMode] = useState<boolean>(getInitialDarkMode);
   const {
+    suggestedName,
     profile,
-    authReady,
     authError,
     enterChat,
     updateDisplayName,
@@ -49,6 +49,7 @@ function OpenlineApp() {
   if (!profile) {
     return (
       <AuthLanding
+        initialName={suggestedName}
         authError={authError}
         darkMode={darkMode}
         onToggleTheme={() => setDarkMode((d) => !d)}
@@ -60,7 +61,6 @@ function OpenlineApp() {
   return (
     <ChatWorkspace
       profile={profile}
-      authReady={authReady}
       darkMode={darkMode}
       onToggleTheme={() => setDarkMode((d) => !d)}
       onUpdateDisplayName={updateDisplayName}

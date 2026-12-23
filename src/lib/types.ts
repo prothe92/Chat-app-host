@@ -1,13 +1,9 @@
-import type { Timestamp } from 'firebase/firestore';
-
-export type UserPresenceStatus = 'online' | 'away' | 'in-voice';
+export type UserPresenceStatus = 'online' | 'in-voice';
 
 export interface UserProfile {
   userId: string;
   displayName: string;
-  photoURL: string;
   status: UserPresenceStatus;
-  updatedAt?: Timestamp | null;
 }
 
 export interface Channel {
@@ -15,8 +11,7 @@ export interface Channel {
   name: string;
   topic: string;
   createdBy: string;
-  isPublic: boolean;
-  createdAt?: Timestamp | null;
+  createdAt: number;
 }
 
 export interface ChatMessage {
@@ -24,15 +19,13 @@ export interface ChatMessage {
   channelId: string;
   senderId: string;
   senderName: string;
-  senderPhoto: string;
   text: string;
   replyToId: string;
   replySenderName: string;
   replyPreview: string;
-  isPublic: boolean;
   isEdited: boolean;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface ReplyTarget {
@@ -45,56 +38,70 @@ export interface VoiceParticipant {
   participantId: string;
   channelId: string;
   displayName: string;
-  photoURL: string;
   isMuted: boolean;
   isDeafened: boolean;
-  isActive: boolean;
-  joinedAt?: Timestamp | null;
-  lastSeenAt?: Timestamp | null;
-}
-
-export type VoiceSignalType = 'offer' | 'answer' | 'candidate' | 'hangup';
-
-export interface VoiceSignal {
-  id: string;
-  channelId: string;
-  fromUid: string;
-  toUid: string;
-  type: VoiceSignalType;
-  sdp: string;
-  candidate: string;
-  sdpMid: string;
-  sdpMLineIndex: number;
-  createdAt?: Timestamp | null;
+  joinedAt: number;
+  lastSeenAt: number;
+  transport: 'tab' | 'direct-peer';
 }
 
 export type PeerConnectionStatus = 'connecting' | 'connected' | 'failed';
 
-export interface StarterChannelDef {
+export type SignalEnvelope =
+  | { kind: 'channel:upsert'; channel: Channel }
+  | { kind: 'message:create'; message: ChatMessage }
+  | { kind: 'message:update'; channelId: string; id: string; text: string; updatedAt: number }
+  | { kind: 'message:delete'; channelId: string; id: string }
+  | { kind: 'voice:join'; participant: VoiceParticipant }
+  | { kind: 'voice:update'; channelId: string; participantId: string; isMuted: boolean; isDeafened: boolean; lastSeenAt: number }
+  | { kind: 'voice:leave'; channelId: string; participantId: string }
+  | { kind: 'voice:ping'; fromUid: string; channelId: string }
+  | {
+      kind: 'rtc:signal';
+      channelId: string;
+      fromUid: string;
+      toUid: string;
+      signalType: 'offer' | 'answer' | 'candidate' | 'hangup';
+      sdp?: string;
+      candidate?: RTCIceCandidateInit;
+    };
+
+export interface ManualInvitePayload {
+  v: 1;
+  mode: 'offer' | 'answer';
+  senderId: string;
+  senderName: string;
   channelId: string;
-  name: string;
-  topic: string;
+  sdp: RTCSessionDescriptionInit;
 }
 
-export const STARTER_CHANNELS: StarterChannelDef[] = [
+export const STARTER_CHANNELS: Channel[] = [
   {
     channelId: 'general',
     name: 'General',
-    topic: 'Public lobby for everyday chat and quick voice drop-ins.',
+    topic: 'Public room synced across tabs and paired WebRTC peers.',
+    createdBy: 'system',
+    createdAt: 1,
   },
   {
     channelId: 'voice-lounge',
     name: 'Voice Lounge',
-    topic: 'Open live audio room for hangouts, Q&A, and group calls.',
+    topic: 'Drop in for direct microphone audio over WebRTC.',
+    createdBy: 'system',
+    createdAt: 2,
   },
   {
     channelId: 'tech-talk',
     name: 'Tech Talk',
-    topic: 'Web dev, static hosting, WebRTC, and open-source tools.',
+    topic: 'HTML single-file builds, WebRTC, and local-first tools.',
+    createdBy: 'system',
+    createdAt: 3,
   },
   {
     channelId: 'random',
     name: 'Random',
-    topic: 'Music, links, side projects, and off-topic conversation.',
+    topic: 'Links, snippets, notes, and everyday chat.',
+    createdBy: 'system',
+    createdAt: 4,
   },
 ];

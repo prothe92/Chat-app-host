@@ -1,30 +1,15 @@
-// Verbatim constraints synchronized with firebase-blueprint.json and firestore.rules
 export const VALIDATION = {
   ID_PATTERN: /^[a-zA-Z0-9_-]+$/,
-  ID_MIN: 1,
   ID_MAX: 128,
   SLUG_PATTERN: /^[a-z0-9][a-z0-9-]*$/,
   SLUG_MIN: 2,
   SLUG_MAX: 48,
-  DISPLAY_NAME_MIN: 1,
   DISPLAY_NAME_MAX: 40,
-  PHOTO_URL_MAX: 500,
-  CHANNEL_NAME_MIN: 1,
   CHANNEL_NAME_MAX: 40,
   CHANNEL_TOPIC_MAX: 140,
-  MESSAGE_TEXT_MIN: 1,
   MESSAGE_TEXT_MAX: 2000,
   REPLY_PREVIEW_MAX: 120,
-  SDP_MAX: 16000,
-  CANDIDATE_MAX: 2000,
-  SDP_MID_MAX: 64,
 } as const;
-
-export function sanitizePhotoUrl(raw?: string | null): string {
-  if (!raw) return '';
-  const trimmed = raw.trim().slice(0, VALIDATION.PHOTO_URL_MAX);
-  return trimmed.startsWith('https://') ? trimmed : '';
-}
 
 export function sanitizeDisplayName(raw?: string | null): string {
   const cleaned = (raw ?? 'Guest').trim().replace(/\s+/g, ' ');
@@ -32,7 +17,7 @@ export function sanitizeDisplayName(raw?: string | null): string {
 }
 
 export function slugifyChannel(raw: string): string {
-  const slug = raw
+  return raw
     .toLowerCase()
     .trim()
     .replace(/[^a-z0-9\s-]/g, '')
@@ -40,7 +25,6 @@ export function slugifyChannel(raw: string): string {
     .replace(/-+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, VALIDATION.SLUG_MAX);
-  return slug;
 }
 
 export function isValidChannelSlug(slug: string): boolean {
@@ -90,4 +74,38 @@ export function getAvatarTone(seed: string): string {
     hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
   }
   return AVATAR_TONES[hash % AVATAR_TONES.length];
+}
+
+export function encodeInviteCode(payload: object): string {
+  const json = JSON.stringify(payload);
+  const bytes = new TextEncoder().encode(json);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function decodeInviteCode<T>(raw: string): T | null {
+  try {
+    const cleaned = raw.trim().replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    const padded = cleaned + '='.repeat((4 - (cleaned.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const json = new TextDecoder().decode(bytes);
+    return JSON.parse(json) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function generateLocalId(prefix = 'id'): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${rand}`;
 }

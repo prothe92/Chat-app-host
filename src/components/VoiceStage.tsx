@@ -2,6 +2,7 @@ import {
   AlertCircle,
   HeadphoneOff,
   Headphones,
+  Link2,
   Mic,
   MicOff,
   PhoneCall,
@@ -34,6 +35,7 @@ interface VoiceStageProps {
   onToggleMute: () => void;
   onToggleDeafen: () => void;
   onTogglePtt: () => void;
+  onOpenPairModal: () => void;
   onPeerVolumeChange: (peerId: string, volume: number) => void;
   onInputDeviceChange: (deviceId: string) => void;
   onDismissError: () => void;
@@ -60,6 +62,7 @@ export function VoiceStage({
   onToggleMute,
   onToggleDeafen,
   onTogglePtt,
+  onOpenPairModal,
   onPeerVolumeChange,
   onInputDeviceChange,
   onDismissError,
@@ -91,17 +94,28 @@ export function VoiceStage({
           </span>
         </div>
 
-        {!isInVoiceThisChannel && (
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={onJoin}
-            disabled={isJoining}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-medium px-3.5 py-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={onOpenPairModal}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-medium px-3 py-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <PhoneCall className="w-3.5 h-3.5" />
-            {isJoining ? 'Connecting…' : 'Join voice'}
+            <Link2 className="w-3.5 h-3.5" />
+            Pair device
           </button>
-        )}
+
+          {!isInVoiceThisChannel && (
+            <button
+              type="button"
+              onClick={onJoin}
+              disabled={isJoining}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-medium px-3.5 py-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <PhoneCall className="w-3.5 h-3.5" />
+              {isJoining ? 'Connecting…' : 'Join voice'}
+            </button>
+          )}
+        </div>
       </div>
 
       {voiceError && (
@@ -148,9 +162,9 @@ export function VoiceStage({
                   ? 'Connection failed'
                   : isInVoiceThisChannel
                     ? 'Connecting…'
-                    : p.isMuted
-                      ? 'Muted'
-                      : 'In voice';
+                    : p.transport === 'direct-peer'
+                      ? 'Paired peer'
+                      : 'In tab';
 
             return (
               <div
@@ -164,7 +178,6 @@ export function VoiceStage({
                 <Avatar
                   seed={p.participantId}
                   name={p.displayName}
-                  photoURL={p.photoURL}
                   size="lg"
                   speaking={isSpeaking}
                 />
@@ -249,7 +262,7 @@ export function VoiceStage({
                   ? pttActive
                     ? 'bg-emerald-600 border-emerald-600 text-white'
                     : 'bg-blue-50 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300'
-                  : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+                  : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
               }`}
             >
               {pushToTalk ? (pttActive ? 'Transmitting' : 'Push-to-talk: Hold Space') : 'Open mic'}
