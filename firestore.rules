@@ -14,14 +14,6 @@ service cloud.firestore {
       return resource.data;
     }
 
-    function isSignedIn() {
-      return request.auth != null;
-    }
-
-    function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -36,17 +28,6 @@ service cloud.firestore {
 
     function channelExists(channelId) {
       return exists(/databases/$(database)/documents/channels/$(channelId));
-    }
-
-    function isValidUser(data) {
-      return data.keys().hasAll(['userId', 'displayName', 'photoURL', 'status', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'displayName', 'photoURL', 'status', 'updatedAt'])
-        && isValidId(data.userId)
-        && data.userId == request.auth.uid
-        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
-        && isValidPhotoUrl(data.photoURL)
-        && data.status is string && data.status in ['online', 'away', 'in-voice']
-        && data.updatedAt is timestamp;
     }
 
     function isValidChannel(data) {
@@ -125,138 +106,70 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
-    // Public chat profiles (no PII stored)
-    match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId);
-      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isVerified()
-        && isValidId(userId)
-        && userId == request.auth.uid
-        && isValidUser(incoming())
-        && incoming().updatedAt == request.time;
-      allow update: if isVerified()
-        && isValidId(userId)
-        && userId == request.auth.uid
-        && isValidUser(incoming())
-        && incoming().userId == existing().userId
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'status', 'updatedAt']);
-      allow delete: if isVerified()
-        && isValidId(userId)
-        && existing().userId == request.auth.uid;
-    }
-
-    // Public channels
+    // Public channels (no user accounts or PII; strict schema + immutable once created)
     match /channels/{channelId} {
-      allow get: if isSignedIn() && isValidSlug(channelId) && resource.data.isPublic == true;
-      allow list: if isSignedIn() && resource.data.isPublic == true;
-      allow create: if isVerified()
-        && isValidSlug(channelId)
+      allow get: if isValidSlug(channelId) && resource.data.isPublic == true;
+      allow list: if resource.data.isPublic == true;
+      allow create: if isValidSlug(channelId)
         && isValidChannel(incoming())
         && incoming().channelId == channelId
-        && incoming().createdBy == request.auth.uid
         && incoming().isPublic == true
         && incoming().createdAt == request.time;
-      allow update: if isVerified()
-        && isValidSlug(channelId)
-        && isValidChannel(incoming())
-        && existing().createdBy == request.auth.uid
-        && incoming().createdBy == existing().createdBy
-        && incoming().channelId == existing().channelId
-        && incoming().createdAt == existing().createdAt
-        && incoming().isPublic == true
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'topic']);
-      allow delete: if false;
+      allow update, delete: if false;
 
-      // Real-time public text messages
+      // Public text messages (strict schema, immutable after send)
       match /messages/{messageId} {
-        allow get: if isSignedIn() && isValidSlug(channelId) && isValidId(messageId) && resource.data.isPublic == true;
-        allow list: if isSignedIn() && isValidSlug(channelId) && resource.data.channelId == channelId && resource.data.isPublic == true;
-        allow create: if isVerified()
-          && isValidSlug(channelId)
+        allow get: if isValidSlug(channelId) && isValidId(messageId) && resource.data.isPublic == true;
+        allow list: if isValidSlug(channelId) && resource.data.channelId == channelId && resource.data.isPublic == true;
+        allow create: if isValidSlug(channelId)
           && isValidId(messageId)
           && isValidMessage(incoming())
           && incoming().channelId == channelId
-          && incoming().senderId == request.auth.uid
           && incoming().isPublic == true
           && incoming().isEdited == false
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && channelExists(channelId);
-        allow update: if isVerified()
-          && isValidSlug(channelId)
-          && isValidId(messageId)
-          && isValidMessage(incoming())
-          && existing().senderId == request.auth.uid
-          && incoming().senderId == existing().senderId
-          && incoming().channelId == existing().channelId
-          && incoming().createdAt == existing().createdAt
-          && incoming().isPublic == true
-          && incoming().isEdited == true
-          && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'isEdited', 'updatedAt']);
-        allow delete: if isVerified()
-          && isValidSlug(channelId)
-          && isValidId(messageId)
-          && existing().senderId == request.auth.uid;
+        allow update, delete: if false;
       }
 
-      // Live VoIP voice room participants
+      // Live VoIP voice room participants (heartbeat + mute/deafen state only)
       match /voiceParticipants/{participantId} {
-        allow get: if isSignedIn() && isValidSlug(channelId) && isValidId(participantId) && resource.data.isActive == true;
-        allow list: if isSignedIn() && isValidSlug(channelId) && resource.data.channelId == channelId && resource.data.isActive == true;
-        allow create: if isVerified()
-          && isValidSlug(channelId)
+        allow get: if isValidSlug(channelId) && isValidId(participantId) && resource.data.isActive == true;
+        allow list: if isValidSlug(channelId) && resource.data.channelId == channelId && resource.data.isActive == true;
+        allow create: if isValidSlug(channelId)
           && isValidId(participantId)
-          && participantId == request.auth.uid
           && isValidVoiceParticipant(incoming())
-          && incoming().participantId == request.auth.uid
+          && incoming().participantId == participantId
           && incoming().channelId == channelId
           && incoming().isActive == true
           && incoming().joinedAt == request.time
           && incoming().lastSeenAt == request.time
           && channelExists(channelId);
-        allow update: if isVerified()
-          && isValidSlug(channelId)
+        allow update: if isValidSlug(channelId)
           && isValidId(participantId)
-          && participantId == request.auth.uid
           && isValidVoiceParticipant(incoming())
-          && existing().participantId == request.auth.uid
           && incoming().participantId == existing().participantId
           && incoming().channelId == existing().channelId
           && incoming().joinedAt == existing().joinedAt
           && incoming().lastSeenAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'isMuted', 'isDeafened', 'isActive', 'lastSeenAt']);
-        allow delete: if isVerified()
-          && isValidSlug(channelId)
-          && isValidId(participantId)
-          && existing().participantId == request.auth.uid;
+        allow delete: if isValidSlug(channelId) && isValidId(participantId);
       }
 
-      // Point-to-point WebRTC SDP & ICE signaling envelopes
+      // Point-to-point WebRTC SDP & ICE signaling envelopes (immutable until consumed & deleted)
       match /signals/{signalId} {
-        allow get: if isSignedIn()
-          && isValidSlug(channelId)
-          && isValidId(signalId)
-          && (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
-        allow list: if isSignedIn()
-          && isValidSlug(channelId)
-          && resource.data.channelId == channelId
-          && resource.data.toUid == request.auth.uid;
-        allow create: if isVerified()
-          && isValidSlug(channelId)
+        allow get: if isValidSlug(channelId) && isValidId(signalId);
+        allow list: if isValidSlug(channelId) && resource.data.channelId == channelId;
+        allow create: if isValidSlug(channelId)
           && isValidId(signalId)
           && isValidVoiceSignal(incoming())
           && incoming().channelId == channelId
-          && incoming().fromUid == request.auth.uid
-          && incoming().toUid != request.auth.uid
+          && incoming().fromUid != incoming().toUid
           && incoming().createdAt == request.time
           && channelExists(channelId);
         allow update: if false;
-        allow delete: if isVerified()
-          && isValidSlug(channelId)
-          && isValidId(signalId)
-          && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid);
+        allow delete: if isValidSlug(channelId) && isValidId(signalId);
       }
     }
   }

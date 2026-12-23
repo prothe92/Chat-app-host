@@ -23,15 +23,13 @@ function getInitialDarkMode(): boolean {
 function OpenlineApp() {
   const [darkMode, setDarkMode] = useState<boolean>(getInitialDarkMode);
   const {
-    user,
     profile,
     authReady,
     authError,
-    isSigningIn,
-    signInWithGoogle,
-    signOutUser,
+    enterChat,
     updateDisplayName,
     setPresenceStatus,
+    leaveChat,
   } = useAuthProfile();
 
   useEffect(() => {
@@ -48,29 +46,13 @@ function OpenlineApp() {
     }
   }, [darkMode]);
 
-  if (!authReady) {
-    return (
-      <div className="h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400">
-        <div className="flex flex-col items-center gap-3">
-          <div className="font-display text-xl font-bold text-slate-900 dark:text-slate-100">
-            Openline
-          </div>
-          <div className="w-24 h-1 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-            <div className="h-full w-1/2 rounded-full bg-blue-600 animate-pulse" />
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (!user || !profile) {
+  if (!profile) {
     return (
       <AuthLanding
-        isSigningIn={isSigningIn}
         authError={authError}
         darkMode={darkMode}
         onToggleTheme={() => setDarkMode((d) => !d)}
-        onSignIn={() => void signInWithGoogle()}
+        onJoin={enterChat}
       />
     );
   }
@@ -79,12 +61,11 @@ function OpenlineApp() {
     <ChatWorkspace
       profile={profile}
       authReady={authReady}
-      emailVerified={Boolean(user.emailVerified)}
       darkMode={darkMode}
       onToggleTheme={() => setDarkMode((d) => !d)}
       onUpdateDisplayName={updateDisplayName}
       onPresenceChange={setPresenceStatus}
-      onSignOut={signOutUser}
+      onLeaveChat={leaveChat}
     />
   );
 }

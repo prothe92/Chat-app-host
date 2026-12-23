@@ -1,12 +1,10 @@
 import {
   addDoc,
   collection,
-  deleteDoc,
   doc,
   getDoc,
   serverTimestamp,
   setDoc,
-  updateDoc,
 } from 'firebase/firestore';
 import {
   db,
@@ -107,36 +105,5 @@ export async function sendMessage(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
-  }
-}
-
-export async function editMessage(
-  channelId: string,
-  messageId: string,
-  rawText: string
-): Promise<void> {
-  const text = rawText.trim().slice(0, VALIDATION.MESSAGE_TEXT_MAX);
-  if (!text) return;
-  const path = `channels/${channelId}/messages/${messageId}`;
-  try {
-    await updateDoc(doc(db, 'channels', channelId, 'messages', messageId), {
-      text,
-      isEdited: true,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
-}
-
-export async function removeMessage(
-  channelId: string,
-  messageId: string
-): Promise<void> {
-  const path = `channels/${channelId}/messages/${messageId}`;
-  try {
-    await deleteDoc(doc(db, 'channels', channelId, 'messages', messageId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

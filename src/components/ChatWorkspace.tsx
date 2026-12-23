@@ -25,7 +25,6 @@ import {
   Mic,
   MicOff,
   Moon,
-  Pencil,
   PhoneCall,
   PhoneOff,
   Plus,
@@ -33,7 +32,6 @@ import {
   Send,
   Smile,
   Sun,
-  Trash2,
   Users,
   X,
 } from 'lucide-react';
@@ -41,8 +39,6 @@ import { useVoiceChat } from '../hooks/useVoiceChat';
 import {
   createPublicChannel,
   createStarterChannels,
-  editMessage,
-  removeMessage,
   sendMessage,
 } from '../lib/chatService';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
@@ -98,23 +94,21 @@ function formatDayLabel(date: Date): string {
 interface ChatWorkspaceProps {
   profile: UserProfile;
   authReady: boolean;
-  emailVerified: boolean;
   darkMode: boolean;
   onToggleTheme: () => void;
   onUpdateDisplayName: (name: string) => Promise<void>;
   onPresenceChange: (status: UserPresenceStatus) => Promise<void>;
-  onSignOut: () => Promise<void>;
+  onLeaveChat: () => Promise<void>;
 }
 
 export function ChatWorkspace({
   profile,
   authReady,
-  emailVerified,
   darkMode,
   onToggleTheme,
   onUpdateDisplayName,
   onPresenceChange,
-  onSignOut,
+  onLeaveChat,
 }: ChatWorkspaceProps) {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [channelsLoaded, setChannelsLoaded] = useState(false);
@@ -125,8 +119,6 @@ export function ChatWorkspace({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editDraft, setEditDraft] = useState('');
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showMembersPanel, setShowMembersPanel] = useState(false);
@@ -220,7 +212,6 @@ export function ChatWorkspace({
       return;
     }
     setMessagesLoaded(false);
-    setEditingId(null);
     setReplyTarget(null);
     setSendError(null);
 
@@ -339,10 +330,6 @@ export function ChatWorkspace({
   const handleSend = async (e?: FormEvent) => {
     e?.preventDefault();
     if (!activeChannelId || !draft.trim() || sending) return;
-    if (!emailVerified) {
-      setSendError('Your Google account email must be verified to send messages.');
-      return;
-    }
     setSending(true);
     setSendError(null);
     const body = draft;
@@ -370,36 +357,11 @@ export function ChatWorkspace({
     }
   };
 
-  const startEdit = (msg: ChatMessage) => {
-    setEditingId(msg.id);
-    setEditDraft(msg.text);
-  };
-
-  const saveEdit = async (messageId: string) => {
-    if (!activeChannelId || !editDraft.trim()) return;
-    try {
-      await editMessage(activeChannelId, messageId, editDraft);
-      setEditingId(null);
-      setEditDraft('');
-    } catch (err) {
-      setSendError(err instanceof Error ? err.message : 'Failed to edit message.');
-    }
-  };
-
-  const handleDelete = async (messageId: string) => {
-    if (!activeChannelId) return;
-    try {
-      await removeMessage(activeChannelId, messageId);
-    } catch (err) {
-      setSendError(err instanceof Error ? err.message : 'Failed to delete message.');
-    }
-  };
-
-  const handleSignOutClick = async () => {
+  const handleLeaveClick = async () => {
     if (voice.activeVoiceChannelId) {
       await voice.leaveVoice();
     }
-    await onSignOut();
+    await onLeaveChat();
   };
 
   // Sidebar content reused for desktop rail and mobile drawer
@@ -575,10 +537,10 @@ export function ChatWorkspace({
           </button>
           <button
             type="button"
-            onClick={() => void handleSignOutClick()}
+            onClick={() => void handleLeaveClick()}
             className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer"
-            aria-label="Sign out"
-            title="Sign out"
+            aria-label="Change name or leave"
+            title="Change name or leave"
           >
             <LogOut className="w-4 h-4" />
           </button>
@@ -808,9 +770,6 @@ export function ChatWorkspace({
                       prevDate !== null &&
                       createdDate.getTime() - prevDate.getTime() < 5 * 60 * 1000;
 
-                    const isOwn = msg.senderId === uid;
-                    const isEditing = editingId === msg.id;
-
                     return (
                       <div key={msg.id}>
                         {showDayDivider && createdDate && (
@@ -870,101 +829,31 @@ export function ChatWorkspace({
                                 <time className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
                                   {formatMessageTime(createdDate)}
                                 </time>
-                                {msg.isEdited && (
-                                  <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                                    edited
-                                  </span>
-                                )}
                               </div>
                             )}
 
-                            {isEditing ? (
-                              <div className="space-y-2 pt-1">
-                                <textarea
-                                  value={editDraft}
-                                  maxLength={VALIDATION.MESSAGE_TEXT_MAX}
-                                  onChange={(e) => setEditDraft(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter' && !e.shiftKey) {
-                                      e.preventDefault();
-                                      void saveEdit(msg.id);
-                                    } else if (e.key === 'Escape') {
-                                      setEditingId(null);
-                                      setEditDraft('');
-                                    }
-                                  }}
-                                  rows={2}
-                                  autoFocus
-                                  className="w-full rounded-lg border border-blue-400 dark:border-blue-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                                />
-                                <div className="flex items-center gap-2 text-xs">
-                                  <button
-                                    type="button"
-                                    onClick={() => void saveEdit(msg.id)}
-                                    className="px-3 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-medium cursor-pointer"
-                                  >
-                                    Save
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setEditingId(null);
-                                      setEditDraft('');
-                                    }}
-                                    className="px-3 py-1 rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
-                                  >
-                                    Cancel
-                                  </button>
-                                </div>
-                              </div>
-                            ) : (
-                              <MessageContent text={msg.text} />
-                            )}
+                            <MessageContent text={msg.text} />
                           </div>
 
                           {/* Hover action toolbar */}
-                          {!isEditing && (
-                            <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 absolute right-2 -top-2.5 flex items-center gap-0.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-0.5 transition-opacity">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setReplyTarget({
-                                    id: msg.id,
-                                    senderName: msg.senderName,
-                                    preview: msg.text,
-                                  });
-                                  composerRef.current?.focus();
-                                }}
-                                className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
-                                aria-label="Reply to message"
-                                title="Reply"
-                              >
-                                <Reply className="w-3.5 h-3.5" />
-                              </button>
-                              {isOwn && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => startEdit(msg)}
-                                    className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
-                                    aria-label="Edit message"
-                                    title="Edit"
-                                  >
-                                    <Pencil className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleDelete(msg.id)}
-                                    className="p-1.5 rounded-md text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 cursor-pointer"
-                                    aria-label="Delete message"
-                                    title="Delete"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          )}
+                          <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 absolute right-2 -top-2.5 flex items-center gap-0.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-0.5 transition-opacity">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReplyTarget({
+                                  id: msg.id,
+                                  senderName: msg.senderName,
+                                  preview: msg.text,
+                                });
+                                composerRef.current?.focus();
+                              }}
+                              className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                              aria-label="Reply to message"
+                              title="Reply"
+                            >
+                              <Reply className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </article>
                       </div>
                     );
