@@ -106,6 +106,90 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidSixDigitCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[0-9]{6}$');
+    }
+
+    function isValidPairing(data) {
+      return data.keys().hasAll([
+          'code', 'channelId', 'hostUid', 'hostName', 'offerSdp',
+          'answerUid', 'answerName', 'answerSdp', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code', 'channelId', 'hostUid', 'hostName', 'offerSdp',
+          'answerUid', 'answerName', 'answerSdp', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidSixDigitCode(data.code)
+        && isValidSlug(data.channelId)
+        && isValidId(data.hostUid)
+        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 40
+        && data.offerSdp is string && data.offerSdp.size() >= 1 && data.offerSdp.size() <= 32000
+        && data.answerUid is string && data.answerUid.size() <= 128
+        && data.answerName is string && data.answerName.size() <= 40
+        && data.answerSdp is string && data.answerSdp.size() <= 32000
+        && data.status is string && data.status in ['waiting', 'answered', 'closed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPairingCandidate(data) {
+      return data.keys().hasAll(['code', 'fromUid', 'role', 'candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'])
+        && data.keys().hasOnly(['code', 'fromUid', 'role', 'candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'])
+        && isValidSixDigitCode(data.code)
+        && isValidId(data.fromUid)
+        && data.role is string && data.role in ['host', 'joiner']
+        && data.candidate is string && data.candidate.size() >= 1 && data.candidate.size() <= 4000
+        && data.sdpMid is string && data.sdpMid.size() <= 64
+        && data.sdpMLineIndex is int && data.sdpMLineIndex >= -1 && data.sdpMLineIndex <= 32
+        && data.createdAt is timestamp;
+    }
+
+    // 6-digit WebRTC pairing rooms (stores full SDP + trickle ICE candidates reliably without OAuth or 4KB caps)
+    match /pairings/{code} {
+      allow get: if isValidSixDigitCode(code);
+      allow list: if false;
+      allow create: if isValidSixDigitCode(code)
+        && isValidPairing(incoming())
+        && incoming().code == code
+        && incoming().status == 'waiting'
+        && incoming().answerUid == ''
+        && incoming().answerSdp == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidSixDigitCode(code)
+        && isValidPairing(incoming())
+        && incoming().code == existing().code
+        && incoming().channelId == existing().channelId
+        && incoming().hostUid == existing().hostUid
+        && incoming().hostName == existing().hostName
+        && incoming().offerSdp == existing().offerSdp
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().status == 'waiting'
+            && incoming().status == 'answered'
+            && incoming().answerUid.size() >= 1
+            && incoming().answerSdp.size() >= 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['answerUid', 'answerName', 'answerSdp', 'status', 'updatedAt']))
+          || (incoming().status == 'closed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isValidSixDigitCode(code);
+
+      match /candidates/{candId} {
+        allow get: if isValidSixDigitCode(code) && isValidId(candId);
+        allow list: if isValidSixDigitCode(code) && resource.data.code == code;
+        allow create: if isValidSixDigitCode(code)
+          && isValidId(candId)
+          && isValidPairingCandidate(incoming())
+          && incoming().code == code
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/pairings/$(code));
+        allow update: if false;
+        allow delete: if isValidSixDigitCode(code) && isValidId(candId);
+      }
+    }
+
     // Public channels (no user accounts or PII; strict schema + immutable once created)
     match /channels/{channelId} {
       allow get: if isValidSlug(channelId) && resource.data.isPublic == true;

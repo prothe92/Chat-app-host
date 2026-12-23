@@ -82,7 +82,7 @@ export function AuthLanding({
       <main className="flex-1 w-full max-w-6xl mx-auto px-6 py-16 md:py-24 flex flex-col justify-center gap-16">
         <div className="max-w-2xl space-y-6">
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Self-contained HTML · No external services · Direct WebRTC voice
+            Single-file HTML · No sign-in required · Direct WebRTC voice
           </p>
           <h1
             className="font-display font-bold tracking-tight text-slate-950 dark:text-white leading-[1.08]"
@@ -91,7 +91,7 @@ export function AuthLanding({
             Type a name and talk straight from one HTML file.
           </h1>
           <p className="text-base md:text-lg text-slate-600 dark:text-slate-400 leading-relaxed max-w-xl">
-            Openline runs directly in your browser with no accounts, no login servers, and no database setup. Tabs on this device sync live automatically, and separate devices pair with a simple 6-digit code.
+            Openline runs directly in your browser with no accounts or login popups. Tabs on this device sync live automatically, and separate devices link using a simple 6-digit code.
           </p>
 
           <form onSubmit={handleSubmit} className="pt-2 space-y-3 max-w-md">
@@ -128,7 +128,7 @@ export function AuthLanding({
               </div>
             )}
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Stored locally on this device only. Nothing is sent to third-party servers.
+              Your name and chat history stay in this browser. No account or password is used.
             </p>
           </form>
         </div>
@@ -157,10 +157,10 @@ export function AuthLanding({
           <div id="self-contained" className="space-y-2.5">
             <HardDrive className="w-5 h-5 text-blue-600 dark:text-blue-400" />
             <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-              Zero external ties
+              No accounts needed
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              No Firebase, no external fonts, no OAuth popups, and no API keys. History lives in browser storage with one-click JSON export and import.
+              No Google Sign-In, no OAuth popups, and no external font links. History stays in browser storage with one-click JSON export and import.
             </p>
           </div>
         </div>

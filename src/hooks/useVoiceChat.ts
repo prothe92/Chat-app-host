@@ -1,4 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import { db, OperationType } from '../lib/firebase';
 import type {
   ConnectedPeerInfo,
   PairingRelayMessage,
@@ -8,19 +25,23 @@ import type {
   VoiceParticipant,
 } from '../lib/types';
 import {
-  derivePairingTopic,
+  formatSixDigitCode,
   generateSixDigitCode,
   normalizeSixDigitCode,
   sanitizeDisplayName,
 } from '../lib/validation';
 
 const BROADCAST_CHANNEL_NAME = 'openline-self-contained-v2';
-const RELAY_BASE_URL = 'https://ntfy.sh';
 const SPEAKING_THRESHOLD = 0.035;
 const TAB_HEARTBEAT_MS = 5000;
 const TAB_STALE_MS = 14000;
 const DC_PING_INTERVAL_MS = 4000;
 const DC_TIMEOUT_MS = 11000;
+const PAIR_CONNECT_TIMEOUT_MS = 15000;
+const ICE_DISCONNECT_GRACE_MS = 4000;
+const MAX_SDP_LEN = 32000;
+const MAX_CANDIDATE_LEN = 4000;
+const MAX_MID_LEN = 64;
 
 export interface AudioDeviceOption {
   deviceId: string;
@@ -50,17 +71,54 @@ function buildRtcConfig(useCrossDeviceNetwork: boolean): RTCConfiguration {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
     ],
   };
 }
 
-async function publishRelayMessage(topic: string, payload: PairingRelayMessage): Promise<void> {
-  const res = await fetch(`${RELAY_BASE_URL}/${topic}`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    throw new Error('Could not reach the pairing relay. Check your internet connection.');
+function logFirestoreIssue(error: unknown, operationType: OperationType, path: string, peerId?: string | null) {
+  console.error(
+    'Firestore Error: ',
+    JSON.stringify({
+      error: error instanceof Error ? error.message : String(error),
+      operationType,
+      path,
+      authInfo: { userId: peerId ?? null, isAnonymous: true, providerInfo: [] },
+    })
+  );
+}
+
+function serializeCandidate(code: string, fromUid: string, role: 'host' | 'joiner', cand: RTCIceCandidate) {
+  const json = cand.toJSON();
+  const candidateStr = (json.candidate ?? '').slice(0, MAX_CANDIDATE_LEN);
+  if (!candidateStr) return null;
+  const rawIdx = typeof json.sdpMLineIndex === 'number' ? json.sdpMLineIndex : -1;
+  const sdpMLineIndex = rawIdx >= -1 && rawIdx <= 32 ? rawIdx : -1;
+  return {
+    code,
+    fromUid,
+    role,
+    candidate: candidateStr,
+    sdpMid: (json.sdpMid ?? '').slice(0, MAX_MID_LEN),
+    sdpMLineIndex,
+    createdAt: serverTimestamp(),
+  };
+}
+
+async function cleanupPairingRoom(code: string): Promise<void> {
+  if (code.length !== 6) return;
+  try {
+    const candsRef = collection(db, 'pairings', code, 'candidates');
+    const snap = await getDocs(query(candsRef, where('code', '==', code), limit(100)));
+    await Promise.allSettled(snap.docs.map((d) => deleteDoc(d.ref)));
+  } catch {
+    // Ignore best-effort cleanup errors
+  }
+  try {
+    await deleteDoc(doc(db, 'pairings', code));
+  } catch {
+    // Ignore best-effort cleanup errors
   }
 }
 
@@ -109,13 +167,21 @@ export function useLocalMesh({
   const rafRef = useRef<number | null>(null);
 
   // Active 6-digit pairing refs
-  const pairSseRef = useRef<EventSource | null>(null);
   const pairBcRef = useRef<BroadcastChannel | null>(null);
+  const pairUnsubRef = useRef<Unsubscribe | null>(null);
+  const pairCandUnsubRef = useRef<Unsubscribe | null>(null);
+  const pairTimeoutRef = useRef<number | null>(null);
+  const pairCodeRef = useRef<string>('');
+  const pairRoleRef = useRef<'host' | 'joiner' | null>(null);
+  const pairActiveRef = useRef<boolean>(false);
+  const pairIsFirestoreRef = useRef<boolean>(false);
+  const pairSeenCandIdsRef = useRef<Set<string>>(new Set());
   const pairPcRef = useRef<RTCPeerConnection | null>(null);
   const pairRemoteUidRef = useRef<string | null>(null);
   const pairHandledOfferRef = useRef<boolean>(false);
   const pairHandledAnswerRef = useRef<boolean>(false);
   const pairPendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const disconnectTimersRef = useRef<Map<string, number>>(new Map());
 
   const onEnvelopeRef = useRef(onEnvelope);
   const profileRef = useRef(profile);
@@ -308,19 +374,39 @@ export function useLocalMesh({
     };
   }, [activeVoiceChannelId, uid]);
 
+  const clearPairTimeout = useCallback(() => {
+    if (pairTimeoutRef.current !== null) {
+      window.clearTimeout(pairTimeoutRef.current);
+      pairTimeoutRef.current = null;
+    }
+  }, []);
+
   const closePairingTransport = useCallback(() => {
-    if (pairSseRef.current) {
-      pairSseRef.current.close();
-      pairSseRef.current = null;
+    pairActiveRef.current = false;
+    clearPairTimeout();
+    if (pairUnsubRef.current) {
+      pairUnsubRef.current();
+      pairUnsubRef.current = null;
+    }
+    if (pairCandUnsubRef.current) {
+      pairCandUnsubRef.current();
+      pairCandUnsubRef.current = null;
     }
     if (pairBcRef.current) {
       pairBcRef.current.close();
       pairBcRef.current = null;
     }
-  }, []);
+    pairSeenCandIdsRef.current.clear();
+  }, [clearPairTimeout]);
 
   const cancelPairing = useCallback(() => {
+    const prevCode = pairCodeRef.current;
+    const prevRole = pairRoleRef.current;
+    const wasFirestore = pairIsFirestoreRef.current;
     closePairingTransport();
+    if (wasFirestore && prevRole === 'host' && prevCode.length === 6) {
+      void cleanupPairingRoom(prevCode);
+    }
     if (pairPcRef.current) {
       const pc = pairPcRef.current;
       pairPcRef.current = null;
@@ -332,6 +418,9 @@ export function useLocalMesh({
         }
       }
     }
+    pairCodeRef.current = '';
+    pairRoleRef.current = null;
+    pairIsFirestoreRef.current = false;
     pairRemoteUidRef.current = null;
     pairHandledOfferRef.current = false;
     pairHandledAnswerRef.current = false;
@@ -359,6 +448,11 @@ export function useLocalMesh({
 
   const closePeer = useCallback(
     (peerId: string, notifyDisconnect = false) => {
+      const graceTimer = disconnectTimersRef.current.get(peerId);
+      if (graceTimer !== undefined) {
+        window.clearTimeout(graceTimer);
+        disconnectTimersRef.current.delete(peerId);
+      }
       const meta = peerNamesRef.current.get(peerId);
       const dc = dataChannelsRef.current.get(peerId);
       if (dc) {
@@ -481,10 +575,18 @@ export function useLocalMesh({
             // Ignore
           }
         }
+        const finishedCode = pairCodeRef.current;
+        const finishedFirestore = pairIsFirestoreRef.current;
         closePairingTransport();
+        if (finishedFirestore && finishedCode.length === 6) {
+          pairCodeRef.current = '';
+          pairIsFirestoreRef.current = false;
+          pairRoleRef.current = null;
+          void cleanupPairingRoom(finishedCode);
+        }
         setPairingPhase('connected');
         const name = peerNamesRef.current.get(remoteId)?.name ?? 'peer';
-        setPairingMessage(`Connected directly to ${name}.`);
+        setPairingMessage(`Connected directly to ${name}. Voice and chat now stream peer-to-peer.`);
         setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'connected' }));
         setPeerNotice(null);
         rebuildConnectedPeerList();
@@ -513,12 +615,37 @@ export function useLocalMesh({
 
   const attachPeerLifecycle = useCallback(
     (pc: RTCPeerConnection, remoteId: string) => {
+      const clearGrace = () => {
+        const timer = disconnectTimersRef.current.get(remoteId);
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          disconnectTimersRef.current.delete(remoteId);
+        }
+      };
+
       const handleState = (state: string) => {
         if (state === 'connected' || state === 'completed') {
+          clearGrace();
           setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'connected' }));
           rebuildConnectedPeerList();
-        } else if (state === 'failed' || state === 'closed' || state === 'disconnected') {
+        } else if (state === 'failed' || state === 'closed') {
+          clearGrace();
           closePeer(remoteId, state !== 'closed');
+        } else if (state === 'disconnected') {
+          if (!disconnectTimersRef.current.has(remoteId)) {
+            const timer = window.setTimeout(() => {
+              disconnectTimersRef.current.delete(remoteId);
+              if (
+                pc.connectionState === 'disconnected' ||
+                pc.iceConnectionState === 'disconnected' ||
+                pc.connectionState === 'failed' ||
+                pc.iceConnectionState === 'failed'
+              ) {
+                closePeer(remoteId, true);
+              }
+            }, ICE_DISCONNECT_GRACE_MS);
+            disconnectTimersRef.current.set(remoteId, timer);
+          }
         } else if (state === 'connecting' || state === 'new' || state === 'checking') {
           setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'connecting' }));
         }
@@ -526,7 +653,13 @@ export function useLocalMesh({
 
       pc.onconnectionstatechange = () => handleState(pc.connectionState);
       pc.oniceconnectionstatechange = () => {
-        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed' || pc.iceConnectionState === 'disconnected') {
+        if (
+          pc.iceConnectionState === 'connected' ||
+          pc.iceConnectionState === 'completed' ||
+          pc.iceConnectionState === 'failed' ||
+          pc.iceConnectionState === 'closed' ||
+          pc.iceConnectionState === 'disconnected'
+        ) {
           handleState(pc.iceConnectionState);
         }
       };
@@ -566,8 +699,8 @@ export function useLocalMesh({
       };
 
       pc.ontrack = (event) => {
-        const [stream] = event.streams;
-        if (stream) wireRemoteAudio(remoteId, stream);
+        const stream = event.streams?.[0] ?? new MediaStream([event.track]);
+        wireRemoteAudio(remoteId, stream);
       };
 
       pc.ondatachannel = (event) => {
@@ -1034,6 +1167,10 @@ export function useLocalMesh({
       if (pendingAudio) {
         remoteAudiosRef.current.delete(tempKey);
         remoteAudiosRef.current.set(remoteId, pendingAudio);
+        if (pendingAudio.srcObject instanceof MediaStream) {
+          detachAnalyser(tempKey);
+          attachAnalyser(remoteId, pendingAudio.srcObject);
+        }
       }
       attachPeerLifecycle(pc, remoteId);
       upsertParticipant({
@@ -1047,7 +1184,40 @@ export function useLocalMesh({
         transport: 'direct-peer',
       });
     },
-    [attachPeerLifecycle, upsertParticipant, wireDataChannel]
+    [attachAnalyser, attachPeerLifecycle, detachAnalyser, upsertParticipant, wireDataChannel]
+  );
+
+  const startHandshakeTimeout = useCallback(
+    (pc: RTCPeerConnection, code: string) => {
+      clearPairTimeout();
+      pairTimeoutRef.current = window.setTimeout(() => {
+        pairTimeoutRef.current = null;
+        if (!pairActiveRef.current) return;
+        const dcOpen = Array.from(dataChannelsRef.current.values()).some(
+          (dc) => dc.readyState === 'open'
+        );
+        if (pc.connectionState === 'connected' || dcOpen) return;
+
+        const iceState = pc.iceConnectionState;
+        const wasFirestore = pairIsFirestoreRef.current;
+        const wasHost = pairRoleRef.current === 'host';
+        closePairingTransport();
+        try {
+          pc.close();
+        } catch {
+          // Ignore
+        }
+        if (pairPcRef.current === pc) pairPcRef.current = null;
+        if (wasFirestore && wasHost && code.length === 6) {
+          void cleanupPairingRoom(code);
+        }
+        setPairingPhase('error');
+        setPairingMessage(
+          `Direct connection timed out (ICE: ${iceState}). Both devices must stay open during pairing. If one is on cellular or a strict school/work firewall, direct WebRTC media may be blocked—try Wi-Fi or generate a fresh code.`
+        );
+      }, PAIR_CONNECT_TIMEOUT_MS);
+    },
+    [clearPairTimeout, closePairingTransport]
   );
 
   // Start a 6-digit pairing session as HOST
@@ -1058,7 +1228,7 @@ export function useLocalMesh({
       setVoiceError(null);
       setPeerNotice(null);
       setPairingPhase('starting');
-      setPairingMessage('Starting microphone and generating 6-digit code…');
+      setPairingMessage('Starting microphone and creating 6-digit pairing room…');
 
       const stream = await ensureLocalMic();
       if (!stream) {
@@ -1067,15 +1237,35 @@ export function useLocalMesh({
         throw new Error('Microphone permission is required for voice pairing.');
       }
 
-      const code = generateSixDigitCode();
-      const topic = derivePairingTopic(code);
+      let code = generateSixDigitCode();
+      if (useCrossDeviceRelay) {
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          try {
+            const existingSnap = await getDoc(doc(db, 'pairings', code));
+            if (!existingSnap.exists()) break;
+            code = generateSixDigitCode();
+          } catch (err) {
+            logFirestoreIssue(err, OperationType.GET, `pairings/${code}`, profile.userId);
+            setPairingPhase('error');
+            setPairingMessage('Could not reach the pairing database. Check your internet connection and try again.');
+            throw new Error('Could not reach the pairing database.');
+          }
+        }
+      }
+
       const localChannelName = `openline-pair-${code}`;
       const pc = new RTCPeerConnection(buildRtcConfig(useCrossDeviceRelay));
       const tempKey = `pending_${code}`;
 
+      pairCodeRef.current = code;
+      pairRoleRef.current = 'host';
+      pairIsFirestoreRef.current = useCrossDeviceRelay;
+      pairActiveRef.current = true;
       pairPcRef.current = pc;
       pairHandledAnswerRef.current = false;
       pairPendingIceRef.current = [];
+      pairSeenCandIdsRef.current.clear();
+
       peersRef.current.set(tempKey, pc);
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
@@ -1087,104 +1277,227 @@ export function useLocalMesh({
       });
 
       pc.ontrack = (event) => {
-        const [remoteStream] = event.streams;
-        if (remoteStream) {
-          const id = pairRemoteUidRef.current ?? tempKey;
-          wireRemoteAudio(id, remoteStream);
-        }
+        const remoteStream = event.streams?.[0] ?? new MediaStream([event.track]);
+        const id = pairRemoteUidRef.current ?? tempKey;
+        wireRemoteAudio(id, remoteStream);
       };
 
-      const sendPairMsg = (msg: PairingRelayMessage) => {
-        try {
-          pairBcRef.current?.postMessage(msg);
-        } catch {
-          // Ignore
-        }
-        if (useCrossDeviceRelay) {
-          void publishRelayMessage(topic, msg).catch((err) => {
-            console.warn('Relay publish failed:', err);
-          });
-        }
-      };
-
-      pc.onicecandidate = (event) => {
-        if (event.candidate && profileRef.current) {
-          sendPairMsg({
-            t: 'ice',
-            fromUid: profileRef.current.userId,
-            fromName: sanitizeDisplayName(profileRef.current.displayName),
-            channelId,
-            toUid: pairRemoteUidRef.current ?? undefined,
-            candidate: event.candidate.toJSON(),
-            ts: Date.now(),
-          });
-        }
-      };
-
-      const handlePairMsg = (msg: PairingRelayMessage) => {
-        if (!profileRef.current || msg.fromUid === profileRef.current.userId) return;
-        if (msg.t === 'answer' && msg.sdp && !pairHandledAnswerRef.current) {
-          pairHandledAnswerRef.current = true;
-          pairRemoteUidRef.current = msg.fromUid;
-          setPairingPhase('connecting');
-          setPairingMessage(`Connecting directly to ${sanitizeDisplayName(msg.fromName)}…`);
-          promotePendingPeer(
-            pc,
-            tempKey,
-            msg.fromUid,
-            sanitizeDisplayName(msg.fromName),
-            channelId
-          );
-          void (async () => {
-            try {
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp as RTCSessionDescriptionInit));
-              for (const c of pairPendingIceRef.current) {
-                await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-              }
-              pairPendingIceRef.current = [];
-            } catch {
-              setPairingPhase('error');
-              setPairingMessage('Could not finish WebRTC handshake.');
+      const applyRemoteAnswer = (remoteUid: string, remoteNameRaw: string, answerSdp: string) => {
+        if (pairHandledAnswerRef.current || !pairActiveRef.current) return;
+        pairHandledAnswerRef.current = true;
+        pairRemoteUidRef.current = remoteUid;
+        const remoteName = sanitizeDisplayName(remoteNameRaw);
+        setPairingPhase('connecting');
+        setPairingMessage(`Answer received from ${remoteName}. Opening direct WebRTC link…`);
+        startHandshakeTimeout(pc, code);
+        promotePendingPeer(pc, tempKey, remoteUid, remoteName, channelId);
+        void (async () => {
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: answerSdp }));
+            for (const c of pairPendingIceRef.current) {
+              await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
             }
-          })();
-        } else if (msg.t === 'ice' && msg.candidate && (!msg.toUid || msg.toUid === profileRef.current.userId)) {
-          if (pc.remoteDescription) {
-            void pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
-          } else {
-            pairPendingIceRef.current.push(msg.candidate);
+            pairPendingIceRef.current = [];
+          } catch {
+            clearPairTimeout();
+            setPairingPhase('error');
+            setPairingMessage('Could not finish WebRTC handshake. Generate a new code and try again.');
           }
-        }
+        })();
       };
 
-      if (typeof BroadcastChannel !== 'undefined') {
-        const pairBc = new BroadcastChannel(localChannelName);
-        pairBcRef.current = pairBc;
-        pairBc.onmessage = (e: MessageEvent<PairingRelayMessage>) => {
-          if (e.data) handlePairMsg(e.data);
-        };
-      }
+      const applyRemoteCandidate = (candInit: RTCIceCandidateInit) => {
+        if (pc.remoteDescription) {
+          void pc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
+        } else {
+          pairPendingIceRef.current.push(candInit);
+        }
+      };
 
       if (useCrossDeviceRelay) {
-        const sse = new EventSource(`${RELAY_BASE_URL}/${topic}/sse?since=10m`);
-        pairSseRef.current = sse;
-        sse.onmessage = (event) => {
-          try {
-            const envelope = JSON.parse(event.data) as { event?: string; message?: string };
-            if (envelope.event === 'message' && envelope.message) {
-              const payload = JSON.parse(envelope.message) as PairingRelayMessage;
-              handlePairMsg(payload);
+        let docCreated = false;
+        const bufferedLocalCands: NonNullable<ReturnType<typeof serializeCandidate>>[] = [];
+
+        const writeHostCandidate = (payload: NonNullable<ReturnType<typeof serializeCandidate>>) => {
+          if (!pairActiveRef.current) return;
+          void addDoc(collection(db, 'pairings', code, 'candidates'), payload).catch((err) => {
+            if (pairActiveRef.current) {
+              logFirestoreIssue(err, OperationType.CREATE, `pairings/${code}/candidates`, profileRef.current?.userId);
             }
-          } catch {
-            // Ignore keepalive/non-JSON
+          });
+        };
+
+        pc.onicecandidate = (event) => {
+          if (!event.candidate || !profileRef.current || !pairActiveRef.current) return;
+          const payload = serializeCandidate(code, profileRef.current.userId, 'host', event.candidate);
+          if (!payload) return;
+          if (docCreated) {
+            writeHostCandidate(payload);
+          } else {
+            bufferedLocalCands.push(payload);
           }
         };
-        sse.onerror = () => {
-          // EventSource auto-reconnects; keep waiting cleanly
-        };
-      }
 
-      const offer = await pc.createOffer({ offerToReceiveAudio: true });
-      await pc.setLocalDescription(offer);
+        const offer = await pc.createOffer({ offerToReceiveAudio: true });
+        await pc.setLocalDescription(offer);
+        const offerSdp = (pc.localDescription?.sdp ?? offer.sdp ?? '').slice(0, MAX_SDP_LEN);
+        if (!offerSdp) {
+          cancelPairing();
+          setPairingPhase('error');
+          setPairingMessage('Could not generate a WebRTC offer in this browser.');
+          throw new Error('Could not generate WebRTC offer.');
+        }
+
+        const roomRef = doc(db, 'pairings', code);
+        try {
+          await setDoc(roomRef, {
+            code,
+            channelId,
+            hostUid: profile.userId,
+            hostName: sanitizeDisplayName(profile.displayName),
+            offerSdp,
+            answerUid: '',
+            answerName: '',
+            answerSdp: '',
+            status: 'waiting',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          logFirestoreIssue(err, OperationType.CREATE, `pairings/${code}`, profile.userId);
+          closePairingTransport();
+          try {
+            pc.close();
+          } catch {
+            // Ignore
+          }
+          setPairingPhase('error');
+          setPairingMessage('Could not save the 6-digit pairing room. Please try again.');
+          throw new Error('Could not save pairing room.');
+        }
+
+        docCreated = true;
+        for (const payload of bufferedLocalCands) {
+          writeHostCandidate(payload);
+        }
+        bufferedLocalCands.length = 0;
+
+        pairUnsubRef.current = onSnapshot(
+          roomRef,
+          (snap) => {
+            if (!snap.exists() || !pairActiveRef.current) return;
+            const data = snap.data() as {
+              status?: string;
+              answerUid?: string;
+              answerName?: string;
+              answerSdp?: string;
+            };
+            if (data.status === 'answered' && data.answerUid && data.answerSdp) {
+              applyRemoteAnswer(data.answerUid, data.answerName ?? 'Peer', data.answerSdp);
+            }
+          },
+          (err) => {
+            if (!pairActiveRef.current) return;
+            logFirestoreIssue(err, OperationType.GET, `pairings/${code}`, profileRef.current?.userId);
+            setPairingPhase('error');
+            setPairingMessage('Lost connection to the pairing room. Generate a new code and try again.');
+          }
+        );
+
+        const candsQuery = query(
+          collection(db, 'pairings', code, 'candidates'),
+          where('code', '==', code),
+          limit(100)
+        );
+        pairCandUnsubRef.current = onSnapshot(
+          candsQuery,
+          (snap) => {
+            if (!pairActiveRef.current) return;
+            snap.docChanges().forEach((change) => {
+              if (change.type !== 'added') return;
+              if (pairSeenCandIdsRef.current.has(change.doc.id)) return;
+              pairSeenCandIdsRef.current.add(change.doc.id);
+              const d = change.doc.data() as {
+                role?: string;
+                fromUid?: string;
+                candidate?: string;
+                sdpMid?: string;
+                sdpMLineIndex?: number;
+              };
+              if (d.role !== 'joiner' || !d.candidate) return;
+              applyRemoteCandidate({
+                candidate: d.candidate,
+                sdpMid: d.sdpMid || undefined,
+                sdpMLineIndex: typeof d.sdpMLineIndex === 'number' && d.sdpMLineIndex >= 0 ? d.sdpMLineIndex : undefined,
+              });
+            });
+          },
+          (err) => {
+            if (!pairActiveRef.current) return;
+            logFirestoreIssue(err, OperationType.LIST, `pairings/${code}/candidates`, profileRef.current?.userId);
+          }
+        );
+      } else {
+        // Same-device tabs only via BroadcastChannel
+        const sendLocal = (msg: PairingRelayMessage) => {
+          try {
+            pairBcRef.current?.postMessage(msg);
+          } catch {
+            // Ignore
+          }
+        };
+
+        pc.onicecandidate = (event) => {
+          if (event.candidate && profileRef.current && pairActiveRef.current) {
+            sendLocal({
+              t: 'ice',
+              fromUid: profileRef.current.userId,
+              fromName: sanitizeDisplayName(profileRef.current.displayName),
+              channelId,
+              toUid: pairRemoteUidRef.current ?? undefined,
+              candidate: event.candidate.toJSON(),
+              ts: Date.now(),
+            });
+          }
+        };
+
+        if (typeof BroadcastChannel !== 'undefined') {
+          const pairBc = new BroadcastChannel(localChannelName);
+          pairBcRef.current = pairBc;
+          pairBc.onmessage = (e: MessageEvent<PairingRelayMessage>) => {
+            const msg = e.data;
+            if (!msg || !profileRef.current || msg.fromUid === profileRef.current.userId) return;
+            if (msg.t === 'answer' && msg.sdp?.sdp) {
+              applyRemoteAnswer(msg.fromUid, msg.fromName, msg.sdp.sdp);
+            } else if (msg.t === 'ice' && msg.candidate && (!msg.toUid || msg.toUid === profileRef.current.userId)) {
+              applyRemoteCandidate(msg.candidate);
+            }
+          };
+        }
+
+        const offer = await pc.createOffer({ offerToReceiveAudio: true });
+        await pc.setLocalDescription(offer);
+
+        const offerMsg: PairingRelayMessage = {
+          t: 'offer',
+          fromUid: profile.userId,
+          fromName: sanitizeDisplayName(profile.displayName),
+          channelId,
+          sdp: pc.localDescription as RTCSessionDescriptionInit,
+          ts: Date.now(),
+        };
+        sendLocal(offerMsg);
+
+        if (pairBcRef.current) {
+          const reannounce = () => {
+            if (pairBcRef.current && !pairHandledAnswerRef.current && pairActiveRef.current) {
+              pairBcRef.current.postMessage(offerMsg);
+              window.setTimeout(reannounce, 1500);
+            }
+          };
+          window.setTimeout(reannounce, 1500);
+        }
+      }
 
       if (!activeChannelRef.current) {
         activeChannelRef.current = channelId;
@@ -1206,40 +1519,22 @@ export function useLocalMesh({
       setPairingPhase('waiting');
       setPairingMessage(
         useCrossDeviceRelay
-          ? 'Waiting for the other device to enter this 6-digit code…'
+          ? `Code ${formatSixDigitCode(code)} saved. Waiting for the other device to enter it…`
           : 'Waiting for another tab on this device to enter this 6-digit code…'
       );
-
-      // Re-broadcast offer periodically while waiting so tabs/late joiners catch it
-      const offerMsg: PairingRelayMessage = {
-        t: 'offer',
-        fromUid: profile.userId,
-        fromName: sanitizeDisplayName(profile.displayName),
-        channelId,
-        sdp: pc.localDescription as RTCSessionDescriptionInit,
-        ts: Date.now(),
-      };
-      sendPairMsg(offerMsg);
-
-      if (pairBcRef.current) {
-        const reannounce = () => {
-          if (pairBcRef.current && !pairHandledAnswerRef.current) {
-            pairBcRef.current.postMessage(offerMsg);
-            window.setTimeout(reannounce, 1500);
-          }
-        };
-        window.setTimeout(reannounce, 1500);
-      }
 
       return code;
     },
     [
       cancelPairing,
       channelId,
+      clearPairTimeout,
+      closePairingTransport,
       ensureLocalMic,
       onVoiceStateChange,
       profile,
       promotePendingPeer,
+      startHandshakeTimeout,
       upsertParticipant,
       wireDataChannel,
       wireRemoteAudio,
@@ -1266,8 +1561,186 @@ export function useLocalMesh({
       setPeerNotice(null);
       setPairingCode(code);
       setPairingPhase('connecting');
-      setPairingMessage('Starting microphone and looking for that 6-digit code…');
 
+      if (useCrossDeviceRelay) {
+        setPairingMessage(`Checking pairing room ${formatSixDigitCode(code)}…`);
+        const roomRef = doc(db, 'pairings', code);
+        let roomData: {
+          channelId: string;
+          hostUid: string;
+          hostName: string;
+          offerSdp: string;
+          status: string;
+          answerUid?: string;
+        };
+
+        try {
+          const snap = await getDoc(roomRef);
+          if (!snap.exists()) {
+            setPairingPhase('error');
+            setPairingMessage(`No room found for ${formatSixDigitCode(code)}. Check the 6 digits and try again.`);
+            return;
+          }
+          roomData = snap.data() as typeof roomData;
+        } catch (err) {
+          logFirestoreIssue(err, OperationType.GET, `pairings/${code}`, profile.userId);
+          setPairingPhase('error');
+          setPairingMessage('Could not reach the pairing database. Check your internet connection and try again.');
+          return;
+        }
+
+        if (roomData.status === 'closed') {
+          setPairingPhase('error');
+          setPairingMessage(`Room ${formatSixDigitCode(code)} has already closed. Ask for a new 6-digit code.`);
+          return;
+        }
+        if (roomData.status === 'answered' && roomData.answerUid && roomData.answerUid !== profile.userId) {
+          setPairingPhase('error');
+          setPairingMessage(`Room ${formatSixDigitCode(code)} is already paired with another device. Ask for a new code.`);
+          return;
+        }
+        if (roomData.hostUid === profile.userId) {
+          setPairingPhase('error');
+          setPairingMessage('You generated this code on this tab. Enter it on a second device or tab.');
+          return;
+        }
+
+        setPairingMessage(`Found ${sanitizeDisplayName(roomData.hostName)}. Starting microphone…`);
+        const stream = await ensureLocalMic();
+        if (!stream) {
+          setPairingPhase('error');
+          setPairingMessage('Microphone permission is required for voice pairing.');
+          return;
+        }
+
+        const remoteId = roomData.hostUid;
+        const remoteName = sanitizeDisplayName(roomData.hostName);
+        pairCodeRef.current = code;
+        pairRoleRef.current = 'joiner';
+        pairIsFirestoreRef.current = true;
+        pairActiveRef.current = true;
+        pairRemoteUidRef.current = remoteId;
+        pairPendingIceRef.current = [];
+        pairSeenCandIdsRef.current.clear();
+
+        const pc = getOrCreatePeer(channelId, remoteId, true);
+        pairPcRef.current = pc;
+        peerNamesRef.current.set(remoteId, {
+          name: remoteName,
+          channelId,
+          transport: 'direct-peer',
+        });
+
+        pc.onicecandidate = (event) => {
+          if (!event.candidate || !profileRef.current || !pairActiveRef.current) return;
+          const payload = serializeCandidate(code, profileRef.current.userId, 'joiner', event.candidate);
+          if (!payload) return;
+          void addDoc(collection(db, 'pairings', code, 'candidates'), payload).catch((err) => {
+            if (pairActiveRef.current) {
+              logFirestoreIssue(err, OperationType.CREATE, `pairings/${code}/candidates`, profileRef.current?.userId);
+            }
+          });
+        };
+
+        if (!activeChannelRef.current) {
+          activeChannelRef.current = channelId;
+          setActiveVoiceChannelId(channelId);
+          upsertParticipant({
+            participantId: profile.userId,
+            channelId,
+            displayName: sanitizeDisplayName(profile.displayName),
+            isMuted: isMutedRef.current,
+            isDeafened: isDeafenedRef.current,
+            joinedAt: Date.now(),
+            lastSeenAt: Date.now(),
+            transport: 'direct-peer',
+          });
+          onVoiceStateChange?.(true);
+        }
+
+        upsertParticipant({
+          participantId: remoteId,
+          channelId,
+          displayName: remoteName,
+          isMuted: false,
+          isDeafened: false,
+          joinedAt: Date.now(),
+          lastSeenAt: Date.now(),
+          transport: 'direct-peer',
+        });
+
+        // Subscribe to all host ICE candidates (including those gathered before we joined)
+        const candsQuery = query(
+          collection(db, 'pairings', code, 'candidates'),
+          where('code', '==', code),
+          limit(100)
+        );
+        pairCandUnsubRef.current = onSnapshot(
+          candsQuery,
+          (snap) => {
+            if (!pairActiveRef.current) return;
+            snap.docChanges().forEach((change) => {
+              if (change.type !== 'added') return;
+              if (pairSeenCandIdsRef.current.has(change.doc.id)) return;
+              pairSeenCandIdsRef.current.add(change.doc.id);
+              const d = change.doc.data() as {
+                role?: string;
+                candidate?: string;
+                sdpMid?: string;
+                sdpMLineIndex?: number;
+              };
+              if (d.role !== 'host' || !d.candidate) return;
+              const candInit: RTCIceCandidateInit = {
+                candidate: d.candidate,
+                sdpMid: d.sdpMid || undefined,
+                sdpMLineIndex: typeof d.sdpMLineIndex === 'number' && d.sdpMLineIndex >= 0 ? d.sdpMLineIndex : undefined,
+              };
+              if (pc.remoteDescription) {
+                void pc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
+              } else {
+                pairPendingIceRef.current.push(candInit);
+              }
+            });
+          },
+          (err) => {
+            if (!pairActiveRef.current) return;
+            logFirestoreIssue(err, OperationType.LIST, `pairings/${code}/candidates`, profileRef.current?.userId);
+          }
+        );
+
+        try {
+          setPairingMessage(`Connecting directly to ${remoteName}…`);
+          await pc.setRemoteDescription(
+            new RTCSessionDescription({ type: 'offer', sdp: roomData.offerSdp })
+          );
+          for (const c of pairPendingIceRef.current) {
+            await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+          }
+          pairPendingIceRef.current = [];
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          const answerSdp = (pc.localDescription?.sdp ?? answer.sdp ?? '').slice(0, MAX_SDP_LEN);
+          await updateDoc(roomRef, {
+            answerUid: profile.userId,
+            answerName: sanitizeDisplayName(profile.displayName),
+            answerSdp,
+            status: 'answered',
+            updatedAt: serverTimestamp(),
+          });
+          setPairingMessage(`Sent answer to ${remoteName}. Opening direct WebRTC link…`);
+          startHandshakeTimeout(pc, code);
+        } catch (err) {
+          logFirestoreIssue(err, OperationType.UPDATE, `pairings/${code}`, profile.userId);
+          closePairingTransport();
+          closePeer(remoteId, false);
+          setPairingPhase('error');
+          setPairingMessage('Could not finish pairing with that code. Ask for a fresh 6-digit code and try again.');
+        }
+        return;
+      }
+
+      // Same-device tabs only via BroadcastChannel
+      setPairingMessage('Starting microphone and looking for that 6-digit code on this device…');
       const stream = await ensureLocalMic();
       if (!stream) {
         setPairingPhase('error');
@@ -1275,26 +1748,24 @@ export function useLocalMesh({
         return;
       }
 
-      const topic = derivePairingTopic(code);
       const localChannelName = `openline-pair-${code}`;
+      pairCodeRef.current = code;
+      pairRoleRef.current = 'joiner';
+      pairIsFirestoreRef.current = false;
+      pairActiveRef.current = true;
       pairHandledOfferRef.current = false;
       pairPendingIceRef.current = [];
 
-      const sendPairMsg = (msg: PairingRelayMessage) => {
+      const sendLocal = (msg: PairingRelayMessage) => {
         try {
           pairBcRef.current?.postMessage(msg);
         } catch {
           // Ignore
         }
-        if (useCrossDeviceRelay) {
-          void publishRelayMessage(topic, msg).catch((err) => {
-            console.warn('Relay publish failed:', err);
-          });
-        }
       };
 
-      const handlePairMsg = (msg: PairingRelayMessage) => {
-        if (!profileRef.current || msg.fromUid === profileRef.current.userId) return;
+      const handleLocalMsg = (msg: PairingRelayMessage) => {
+        if (!profileRef.current || msg.fromUid === profileRef.current.userId || !pairActiveRef.current) return;
 
         if (msg.t === 'offer' && msg.sdp && !pairHandledOfferRef.current) {
           pairHandledOfferRef.current = true;
@@ -1303,7 +1774,7 @@ export function useLocalMesh({
           pairRemoteUidRef.current = remoteId;
           setPairingMessage(`Found ${remoteName}. Completing direct WebRTC connection…`);
 
-          const pc = getOrCreatePeer(channelId, remoteId, useCrossDeviceRelay);
+          const pc = getOrCreatePeer(channelId, remoteId, false);
           pairPcRef.current = pc;
           peerNamesRef.current.set(remoteId, {
             name: remoteName,
@@ -1311,8 +1782,8 @@ export function useLocalMesh({
             transport: 'direct-peer',
           });
           pc.onicecandidate = (event) => {
-            if (event.candidate && profileRef.current) {
-              sendPairMsg({
+            if (event.candidate && profileRef.current && pairActiveRef.current) {
+              sendLocal({
                 t: 'ice',
                 fromUid: profileRef.current.userId,
                 fromName: sanitizeDisplayName(profileRef.current.displayName),
@@ -1351,6 +1822,8 @@ export function useLocalMesh({
             transport: 'direct-peer',
           });
 
+          startHandshakeTimeout(pc, code);
+
           void (async () => {
             try {
               await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp as RTCSessionDescriptionInit));
@@ -1360,7 +1833,7 @@ export function useLocalMesh({
               pairPendingIceRef.current = [];
               const answer = await pc.createAnswer();
               await pc.setLocalDescription(answer);
-              sendPairMsg({
+              sendLocal({
                 t: 'answer',
                 fromUid: profileRef.current!.userId,
                 fromName: sanitizeDisplayName(profileRef.current!.displayName),
@@ -1370,6 +1843,7 @@ export function useLocalMesh({
                 ts: Date.now(),
               });
             } catch {
+              clearPairTimeout();
               setPairingPhase('error');
               setPairingMessage('Could not accept that invite. Generate a new 6-digit code and try again.');
             }
@@ -1392,30 +1866,32 @@ export function useLocalMesh({
         const pairBc = new BroadcastChannel(localChannelName);
         pairBcRef.current = pairBc;
         pairBc.onmessage = (e: MessageEvent<PairingRelayMessage>) => {
-          if (e.data) handlePairMsg(e.data);
+          if (e.data) handleLocalMsg(e.data);
         };
       }
 
-      if (useCrossDeviceRelay) {
-        const sse = new EventSource(`${RELAY_BASE_URL}/${topic}/sse?since=10m`);
-        pairSseRef.current = sse;
-        sse.onmessage = (event) => {
-          try {
-            const envelope = JSON.parse(event.data) as { event?: string; message?: string };
-            if (envelope.event === 'message' && envelope.message) {
-              const payload = JSON.parse(envelope.message) as PairingRelayMessage;
-              handlePairMsg(payload);
-            }
-          } catch {
-            // Ignore keepalive
-          }
-        };
-        sse.onerror = () => {
-          // Keeps listening
-        };
-      }
+      pairTimeoutRef.current = window.setTimeout(() => {
+        pairTimeoutRef.current = null;
+        if (!pairHandledOfferRef.current && pairActiveRef.current) {
+          closePairingTransport();
+          setPairingPhase('error');
+          setPairingMessage(`No local tab found hosting ${formatSixDigitCode(code)}. Check the code or enable cross-device pairing.`);
+        }
+      }, PAIR_CONNECT_TIMEOUT_MS);
     },
-    [cancelPairing, channelId, ensureLocalMic, getOrCreatePeer, onVoiceStateChange, profile, upsertParticipant]
+    [
+      cancelPairing,
+      channelId,
+      clearPairTimeout,
+      closePairingTransport,
+      closePeer,
+      ensureLocalMic,
+      getOrCreatePeer,
+      onVoiceStateChange,
+      profile,
+      startHandshakeTimeout,
+      upsertParticipant,
+    ]
   );
 
   const disconnectPeer = useCallback(

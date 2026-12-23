@@ -1,41 +1,5 @@
 {
   "entities": {
-    "UserProfile": {
-      "title": "UserProfile",
-      "description": "Public chat identity profile for an authenticated participant (no PII such as email or phone).",
-      "type": "object",
-      "properties": {
-        "userId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Firebase Auth UID matching the document ID."
-        },
-        "displayName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 40,
-          "description": "Public nickname shown beside chat messages and voice tiles."
-        },
-        "photoURL": {
-          "type": "string",
-          "maxLength": 500,
-          "description": "Optional HTTPS avatar URL or empty string."
-        },
-        "status": {
-          "type": "string",
-          "enum": ["online", "away", "in-voice"],
-          "description": "Current user availability status."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp of last profile update."
-        }
-      },
-      "required": ["userId", "displayName", "photoURL", "status", "updatedAt"]
-    },
     "Channel": {
       "title": "Channel",
       "description": "Public text and VoIP voice room channel.",
@@ -64,7 +28,7 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "UID of the user who created the channel."
+          "description": "Peer ID of the user who created the channel."
         },
         "isPublic": {
           "type": "boolean",
@@ -95,7 +59,7 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "UID of the message author."
+          "description": "Peer ID of the message author."
         },
         "senderName": {
           "type": "string",
@@ -173,7 +137,7 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "UID matching the document ID."
+          "description": "Peer ID matching the document ID."
         },
         "channelId": {
           "type": "string",
@@ -245,14 +209,14 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Sender peer UID."
+          "description": "Sender peer ID."
         },
         "toUid": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Intended recipient peer UID."
+          "description": "Intended recipient peer ID."
         },
         "type": {
           "type": "string",
@@ -295,12 +259,154 @@
         "sdpMLineIndex",
         "createdAt"
       ]
+    },
+    "Pairing": {
+      "title": "Pairing",
+      "description": "Temporary 6-digit WebRTC pairing room storing full Offer/Answer SDP until direct peer connection opens.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[0-9]{6}$",
+          "description": "6-digit numeric room code matching the document ID."
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9][a-z0-9\\-]*$",
+          "description": "Channel slug where the host started pairing."
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Host tab peer ID."
+        },
+        "hostName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Host display name."
+        },
+        "offerSdp": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32000,
+          "description": "Full WebRTC SDP offer."
+        },
+        "answerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Joiner tab peer ID once answered, or empty string."
+        },
+        "answerName": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Joiner display name once answered, or empty string."
+        },
+        "answerSdp": {
+          "type": "string",
+          "maxLength": 32000,
+          "description": "Full WebRTC SDP answer once answered, or empty string."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "answered", "closed"],
+          "description": "Lifecycle status of the pairing room."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of room creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "code",
+        "channelId",
+        "hostUid",
+        "hostName",
+        "offerSdp",
+        "answerUid",
+        "answerName",
+        "answerSdp",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PairingCandidate": {
+      "title": "PairingCandidate",
+      "description": "Trickle ICE candidate belonging to a 6-digit pairing room.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[0-9]{6}$",
+          "description": "Parent 6-digit pairing room code."
+        },
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Peer ID that gathered the candidate."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["host", "joiner"],
+          "description": "Side of the pairing handshake."
+        },
+        "candidate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "Serialized ICE candidate string."
+        },
+        "sdpMid": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ICE candidate sdpMid value."
+        },
+        "sdpMLineIndex": {
+          "type": "integer",
+          "description": "ICE candidate sdpMLineIndex value (-1 when unused)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when candidate was recorded."
+        }
+      },
+      "required": [
+        "code",
+        "fromUid",
+        "role",
+        "candidate",
+        "sdpMid",
+        "sdpMLineIndex",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
-    "/users/{userId}": {
-      "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Public chat profile documents keyed by Auth UID without PII."
+    "/pairings/{code}": {
+      "schema": { "$ref": "#/entities/Pairing" },
+      "description": "Temporary 6-digit WebRTC pairing rooms (no login required)."
+    },
+    "/pairings/{code}/candidates/{candId}": {
+      "schema": { "$ref": "#/entities/PairingCandidate" },
+      "description": "Trickle ICE candidates for a 6-digit pairing room."
     },
     "/channels/{channelId}": {
       "schema": { "$ref": "#/entities/Channel" },

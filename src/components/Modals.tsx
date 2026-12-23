@@ -302,7 +302,7 @@ export function PairDeviceModal({
             className="mt-0.5 rounded accent-blue-600"
           />
           <span>
-            Enable cross-device pairing (uses a temporary handshake relay &amp; STUN only while matching the 6 digits; voice and chat stream directly peer-to-peer afterward). Uncheck for same-device tabs only.
+            Cross-device pairing (saves the full connection handshake temporarily under this 6-digit code—no login or long strings; deleted once direct WebRTC voice &amp; chat connect). Uncheck for same-device tabs only.
           </span>
         </label>
 
@@ -379,17 +379,28 @@ export function PairDeviceModal({
         )}
 
         {pairingMessage && (
-          <p
-            className={`text-xs leading-relaxed ${
+          <div
+            className={`rounded-lg px-3 py-2 text-xs leading-relaxed ${
               pairingPhase === 'error'
-                ? 'text-rose-600 dark:text-rose-400'
+                ? 'border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
                 : pairingPhase === 'connected'
-                  ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                  : 'text-slate-600 dark:text-slate-400'
+                  ? 'border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 font-medium'
+                  : 'border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300'
             }`}
           >
             {pairingMessage}
-          </p>
+            {pairingPhase === 'error' && tab === 'join' && codeInput.length === 6 && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  onClick={() => void onJoinCode(codeInput, useCrossDevice)}
+                  className="text-xs font-semibold underline hover:no-underline cursor-pointer"
+                >
+                  Retry connecting
+                </button>
+              </div>
+            )}
+          </div>
         )}
 
         <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
