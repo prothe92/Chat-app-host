@@ -91,7 +91,7 @@ export function AuthLanding({
             Type a name and talk straight from one HTML file.
           </h1>
           <p className="text-base md:text-lg text-slate-600 dark:text-slate-400 leading-relaxed max-w-xl">
-            Openline runs entirely by itself in your browser—no accounts, no external databases, and no login servers. Messages and voice sync live across open tabs and directly between devices using copy-paste WebRTC invite codes.
+            Openline runs directly in your browser with no accounts, no login servers, and no database setup. Tabs on this device sync live automatically, and separate devices pair with a simple 6-digit code.
           </p>
 
           <form onSubmit={handleSubmit} className="pt-2 space-y-3 max-w-md">
@@ -150,7 +150,7 @@ export function AuthLanding({
               Serverless peer pairing
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              Multiple tabs sync automatically via BroadcastChannel. To talk with another device, exchange a compact WebRTC Offer and Answer code inside Connect Peer.
+              Multiple tabs sync automatically via BroadcastChannel. To talk with another device, enter a simple 6-digit code inside Pair device—no base64 copy-paste strings.
             </p>
           </div>
 

@@ -1,26 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
-  ManualInvitePayload,
+  ConnectedPeerInfo,
+  PairingRelayMessage,
   PeerConnectionStatus,
   SignalEnvelope,
   UserProfile,
   VoiceParticipant,
 } from '../lib/types';
 import {
-  decodeInviteCode,
-  encodeInviteCode,
+  derivePairingTopic,
+  generateSixDigitCode,
+  normalizeSixDigitCode,
   sanitizeDisplayName,
 } from '../lib/validation';
 
-const BROADCAST_CHANNEL_NAME = 'openline-self-contained-v1';
+const BROADCAST_CHANNEL_NAME = 'openline-self-contained-v2';
+const RELAY_BASE_URL = 'https://ntfy.sh';
 const SPEAKING_THRESHOLD = 0.035;
-const HEARTBEAT_MS = 10000;
-const STALE_MS = 35000;
+const TAB_HEARTBEAT_MS = 5000;
+const TAB_STALE_MS = 14000;
+const DC_PING_INTERVAL_MS = 4000;
+const DC_TIMEOUT_MS = 11000;
 
 export interface AudioDeviceOption {
   deviceId: string;
   label: string;
 }
+
+export type PairingPhase =
+  | 'idle'
+  | 'starting'
+  | 'waiting'
+  | 'connecting'
+  | 'connected'
+  | 'error';
 
 interface UseLocalMeshArgs {
   channelId: string | null;
@@ -29,26 +42,8 @@ interface UseLocalMeshArgs {
   onVoiceStateChange?: (inVoice: boolean) => void;
 }
 
-function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 2500): Promise<void> {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = window.setTimeout(() => {
-      pc.removeEventListener('icegatheringstatechange', onChange);
-      resolve();
-    }, timeoutMs);
-    const onChange = () => {
-      if (pc.iceGatheringState === 'complete') {
-        window.clearTimeout(timer);
-        pc.removeEventListener('icegatheringstatechange', onChange);
-        resolve();
-      }
-    };
-    pc.addEventListener('icegatheringstatechange', onChange);
-  });
-}
-
-function buildRtcConfig(useOptionalStun: boolean): RTCConfiguration {
-  if (!useOptionalStun) {
+function buildRtcConfig(useCrossDeviceNetwork: boolean): RTCConfiguration {
+  if (!useCrossDeviceNetwork) {
     return { iceServers: [] };
   }
   return {
@@ -57,6 +52,16 @@ function buildRtcConfig(useOptionalStun: boolean): RTCConfiguration {
       { urls: 'stun:stun1.l.google.com:19302' },
     ],
   };
+}
+
+async function publishRelayMessage(topic: string, payload: PairingRelayMessage): Promise<void> {
+  const res = await fetch(`${RELAY_BASE_URL}/${topic}`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error('Could not reach the pairing relay. Check your internet connection.');
+  }
 }
 
 export function useLocalMesh({
@@ -73,12 +78,18 @@ export function useLocalMesh({
   const [pushToTalk, setPushToTalk] = useState(false);
   const [pttActive, setPttActive] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [peerNotice, setPeerNotice] = useState<string | null>(null);
   const [speakingIds, setSpeakingIds] = useState<Set<string>>(new Set());
   const [peerStatuses, setPeerStatuses] = useState<Record<string, PeerConnectionStatus>>({});
   const [peerVolumes, setPeerVolumes] = useState<Record<string, number>>({});
   const [inputDevices, setInputDevices] = useState<AudioDeviceOption[]>([]);
   const [selectedInputId, setSelectedInputId] = useState<string>('');
-  const [connectedDataPeers, setConnectedDataPeers] = useState<string[]>([]);
+  const [connectedPeers, setConnectedPeers] = useState<ConnectedPeerInfo[]>([]);
+
+  // 6-digit pairing state
+  const [pairingCode, setPairingCode] = useState<string>('');
+  const [pairingPhase, setPairingPhase] = useState<PairingPhase>('idle');
+  const [pairingMessage, setPairingMessage] = useState<string | null>(null);
 
   const uid = profile?.userId ?? null;
   const isInVoiceThisChannel =
@@ -88,13 +99,23 @@ export function useLocalMesh({
   const localStreamRef = useRef<MediaStream | null>(null);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const dataChannelsRef = useRef<Map<string, RTCDataChannel>>(new Map());
-  const pendingManualOfferRef = useRef<{ pc: RTCPeerConnection; channelId: string } | null>(null);
+  const dcLastSeenRef = useRef<Map<string, number>>(new Map());
+  const peerNamesRef = useRef<Map<string, { name: string; channelId: string; transport: 'tab' | 'direct-peer' }>>(new Map());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const remoteAudiosRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analysersRef = useRef<Map<string, AnalyserNode>>(new Map());
   const analyserSourcesRef = useRef<Map<string, MediaStreamAudioSourceNode>>(new Map());
   const rafRef = useRef<number | null>(null);
+
+  // Active 6-digit pairing refs
+  const pairSseRef = useRef<EventSource | null>(null);
+  const pairBcRef = useRef<BroadcastChannel | null>(null);
+  const pairPcRef = useRef<RTCPeerConnection | null>(null);
+  const pairRemoteUidRef = useRef<string | null>(null);
+  const pairHandledOfferRef = useRef<boolean>(false);
+  const pairHandledAnswerRef = useRef<boolean>(false);
+  const pairPendingIceRef = useRef<RTCIceCandidateInit[]>([]);
 
   const onEnvelopeRef = useRef(onEnvelope);
   const profileRef = useRef(profile);
@@ -115,15 +136,23 @@ export function useLocalMesh({
   pttActiveRef.current = pttActive;
   peerVolumesRef.current = peerVolumes;
 
-  const syncDataPeerList = useCallback(() => {
-    const openIds: string[] = [];
-    dataChannelsRef.current.forEach((dc, id) => {
-      if (dc.readyState === 'open') openIds.push(id);
+  const rebuildConnectedPeerList = useCallback(() => {
+    const list: ConnectedPeerInfo[] = [];
+    dataChannelsRef.current.forEach((dc, peerId) => {
+      if (dc.readyState === 'open' && !peerId.startsWith('pending_')) {
+        const meta = peerNamesRef.current.get(peerId);
+        list.push({
+          peerId,
+          displayName: meta?.name ?? 'Peer',
+          channelId: meta?.channelId ?? activeChannelRef.current ?? 'general',
+          transport: meta?.transport ?? 'direct-peer',
+          status: 'connected',
+        });
+      }
     });
-    setConnectedDataPeers(openIds);
+    setConnectedPeers(list);
   }, []);
 
-  // Broadcast an envelope to other tabs (BroadcastChannel) AND directly paired WebRTC DataChannels
   const broadcastEnvelope = useCallback((env: SignalEnvelope) => {
     try {
       bcRef.current?.postMessage(env);
@@ -136,7 +165,7 @@ export function useLocalMesh({
         try {
           dc.send(serialized);
         } catch {
-          // Ignore send failure on closing channel
+          // Ignore send failure
         }
       }
     });
@@ -178,7 +207,7 @@ export function useLocalMesh({
           }))
       );
     } catch {
-      // Ignore enumeration errors
+      // Ignore
     }
   }, []);
 
@@ -222,7 +251,7 @@ export function useLocalMesh({
     analysersRef.current.delete(id);
   }, []);
 
-  // Voice activity loop
+  // Voice activity animation loop
   useEffect(() => {
     if (!activeVoiceChannelId) {
       if (rafRef.current !== null) {
@@ -232,7 +261,6 @@ export function useLocalMesh({
       setSpeakingIds(new Set());
       return;
     }
-
     const buf = new Uint8Array(128);
     let lastEmit = 0;
 
@@ -280,8 +308,58 @@ export function useLocalMesh({
     };
   }, [activeVoiceChannelId, uid]);
 
+  const closePairingTransport = useCallback(() => {
+    if (pairSseRef.current) {
+      pairSseRef.current.close();
+      pairSseRef.current = null;
+    }
+    if (pairBcRef.current) {
+      pairBcRef.current.close();
+      pairBcRef.current = null;
+    }
+  }, []);
+
+  const cancelPairing = useCallback(() => {
+    closePairingTransport();
+    if (pairPcRef.current) {
+      const pc = pairPcRef.current;
+      pairPcRef.current = null;
+      if (pc.connectionState !== 'connected') {
+        try {
+          pc.close();
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    pairRemoteUidRef.current = null;
+    pairHandledOfferRef.current = false;
+    pairHandledAnswerRef.current = false;
+    pairPendingIceRef.current = [];
+    setPairingPhase('idle');
+    setPairingCode('');
+    setPairingMessage(null);
+  }, [closePairingTransport]);
+
+  const removeParticipant = useCallback((participantId: string) => {
+    setVoiceParticipants((prev) => prev.filter((item) => item.participantId !== participantId));
+  }, []);
+
+  const upsertParticipant = useCallback((p: VoiceParticipant) => {
+    setVoiceParticipants((prev) => {
+      const idx = prev.findIndex((item) => item.participantId === p.participantId);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], ...p };
+        return next;
+      }
+      return [...prev, p];
+    });
+  }, []);
+
   const closePeer = useCallback(
-    (peerId: string) => {
+    (peerId: string, notifyDisconnect = false) => {
+      const meta = peerNamesRef.current.get(peerId);
       const dc = dataChannelsRef.current.get(peerId);
       if (dc) {
         dc.onopen = null;
@@ -293,18 +371,25 @@ export function useLocalMesh({
           // Ignore
         }
         dataChannelsRef.current.delete(peerId);
-        syncDataPeerList();
       }
+      dcLastSeenRef.current.delete(peerId);
+
       const pc = peersRef.current.get(peerId);
       if (pc) {
         pc.onicecandidate = null;
         pc.ontrack = null;
         pc.onconnectionstatechange = null;
+        pc.oniceconnectionstatechange = null;
         pc.ondatachannel = null;
-        pc.close();
+        try {
+          pc.close();
+        } catch {
+          // Ignore
+        }
         peersRef.current.delete(peerId);
       }
       pendingIceRef.current.delete(peerId);
+
       const audioEl = remoteAudiosRef.current.get(peerId);
       if (audioEl) {
         audioEl.pause();
@@ -314,14 +399,21 @@ export function useLocalMesh({
       }
       detachAnalyser(peerId);
       knownPeersRef.current.delete(peerId);
+      peerNamesRef.current.delete(peerId);
+      removeParticipant(peerId);
       setPeerStatuses((prev) => {
         if (!(peerId in prev)) return prev;
         const copy = { ...prev };
         delete copy[peerId];
         return copy;
       });
+      rebuildConnectedPeerList();
+
+      if (notifyDisconnect && meta?.name) {
+        setPeerNotice(`${meta.name} disconnected.`);
+      }
     },
-    [detachAnalyser, syncDataPeerList]
+    [detachAnalyser, rebuildConnectedPeerList, removeParticipant]
   );
 
   const wireRemoteAudio = useCallback(
@@ -346,53 +438,108 @@ export function useLocalMesh({
   );
 
   const wireDataChannel = useCallback(
-    (remoteId: string, dc: RTCDataChannel) => {
+    (
+      remoteId: string,
+      dc: RTCDataChannel,
+      meta?: { name: string; channelId: string; transport: 'tab' | 'direct-peer' }
+    ) => {
+      if (meta) peerNamesRef.current.set(remoteId, meta);
       dataChannelsRef.current.set(remoteId, dc);
+      dcLastSeenRef.current.set(remoteId, Date.now());
+
       dc.onopen = () => {
-        syncDataPeerList();
+        dcLastSeenRef.current.set(remoteId, Date.now());
         const me = profileRef.current;
-        const chan = activeChannelRef.current;
-        if (me && chan) {
-          const hello: SignalEnvelope = {
-            kind: 'voice:join',
-            participant: {
-              participantId: me.userId,
-              channelId: chan,
-              displayName: sanitizeDisplayName(me.displayName),
-              isMuted: isMutedRef.current,
-              isDeafened: isDeafenedRef.current,
-              joinedAt: Date.now(),
-              lastSeenAt: Date.now(),
-              transport: 'direct-peer',
-            },
-          };
+        const chan = meta?.channelId ?? activeChannelRef.current ?? 'general';
+        if (me) {
           try {
-            dc.send(JSON.stringify(hello));
+            dc.send(
+              JSON.stringify({
+                kind: 'dc:ping',
+                fromUid: me.userId,
+                displayName: sanitizeDisplayName(me.displayName),
+                channelId: chan,
+                ts: Date.now(),
+              } satisfies SignalEnvelope)
+            );
+            dc.send(
+              JSON.stringify({
+                kind: 'voice:join',
+                participant: {
+                  participantId: me.userId,
+                  channelId: chan,
+                  displayName: sanitizeDisplayName(me.displayName),
+                  isMuted: isMutedRef.current,
+                  isDeafened: isDeafenedRef.current,
+                  joinedAt: Date.now(),
+                  lastSeenAt: Date.now(),
+                  transport: 'direct-peer',
+                },
+              } satisfies SignalEnvelope)
+            );
           } catch {
             // Ignore
           }
         }
+        closePairingTransport();
+        setPairingPhase('connected');
+        const name = peerNamesRef.current.get(remoteId)?.name ?? 'peer';
+        setPairingMessage(`Connected directly to ${name}.`);
+        setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'connected' }));
+        setPeerNotice(null);
+        rebuildConnectedPeerList();
       };
+
       dc.onclose = () => {
-        dataChannelsRef.current.delete(remoteId);
-        syncDataPeerList();
+        closePeer(remoteId, true);
       };
+
+      dc.onerror = () => {
+        closePeer(remoteId, true);
+      };
+
       dc.onmessage = (event) => {
+        dcLastSeenRef.current.set(remoteId, Date.now());
         try {
           const env = JSON.parse(String(event.data)) as SignalEnvelope;
-          handleIncomingRef.current(env, 'direct-peer');
+          handleIncomingRef.current(env, 'direct-peer', remoteId);
         } catch {
-          // Ignore malformed data message
+          // Ignore malformed packet
         }
       };
     },
-    [syncDataPeerList]
+    [closePairingTransport, closePeer, rebuildConnectedPeerList]
+  );
+
+  const attachPeerLifecycle = useCallback(
+    (pc: RTCPeerConnection, remoteId: string) => {
+      const handleState = (state: string) => {
+        if (state === 'connected' || state === 'completed') {
+          setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'connected' }));
+          rebuildConnectedPeerList();
+        } else if (state === 'failed' || state === 'closed' || state === 'disconnected') {
+          closePeer(remoteId, state !== 'closed');
+        } else if (state === 'connecting' || state === 'new' || state === 'checking') {
+          setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'connecting' }));
+        }
+      };
+
+      pc.onconnectionstatechange = () => handleState(pc.connectionState);
+      pc.oniceconnectionstatechange = () => {
+        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed' || pc.iceConnectionState === 'disconnected') {
+          handleState(pc.iceConnectionState);
+        }
+      };
+    },
+    [closePeer, rebuildConnectedPeerList]
   );
 
   const getOrCreatePeer = useCallback(
-    (targetChannelId: string, remoteId: string, useStun = false): RTCPeerConnection => {
+    (targetChannelId: string, remoteId: string, useStun: boolean): RTCPeerConnection => {
       const existing = peersRef.current.get(remoteId);
-      if (existing && existing.connectionState !== 'closed') return existing;
+      if (existing && existing.connectionState !== 'closed' && existing.connectionState !== 'failed') {
+        return existing;
+      }
       if (existing) closePeer(remoteId);
 
       const pc = new RTCPeerConnection(buildRtcConfig(useStun));
@@ -427,22 +574,10 @@ export function useLocalMesh({
         wireDataChannel(remoteId, event.channel);
       };
 
-      pc.onconnectionstatechange = () => {
-        const s = pc.connectionState;
-        if (s === 'connected') {
-          setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'connected' }));
-        } else if (s === 'failed') {
-          setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'failed' }));
-        } else if (s === 'connecting' || s === 'new') {
-          setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'connecting' }));
-        } else if (s === 'closed') {
-          closePeer(remoteId);
-        }
-      };
-
+      attachPeerLifecycle(pc, remoteId);
       return pc;
     },
-    [broadcastEnvelope, closePeer, wireDataChannel, wireRemoteAudio]
+    [attachPeerLifecycle, broadcastEnvelope, closePeer, wireDataChannel, wireRemoteAudio]
   );
 
   const flushPendingIce = useCallback(async (remoteId: string, pc: RTCPeerConnection) => {
@@ -483,7 +618,7 @@ export function useLocalMesh({
     } catch (error) {
       const name = (error as { name?: string })?.name ?? '';
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setVoiceError('Microphone permission denied. Allow microphone access in your browser to speak.');
+        setVoiceError('Microphone permission denied. Allow microphone access to speak.');
       } else if (name === 'NotFoundError') {
         setVoiceError('No microphone detected. Connect a microphone and try again.');
       } else {
@@ -493,25 +628,8 @@ export function useLocalMesh({
     }
   }, [applyMicTrackState, attachAnalyser, refreshAudioDevices, selectedInputId]);
 
-  const upsertParticipant = useCallback((p: VoiceParticipant) => {
-    setVoiceParticipants((prev) => {
-      const idx = prev.findIndex((item) => item.participantId === p.participantId);
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = { ...next[idx], ...p };
-        return next;
-      }
-      return [...prev, p];
-    });
-  }, []);
-
-  const removeParticipant = useCallback((participantId: string) => {
-    setVoiceParticipants((prev) => prev.filter((item) => item.participantId !== participantId));
-  }, []);
-
-  // Central handler for envelopes arriving over BroadcastChannel or direct RTCDataChannel
   const handleIncoming = useCallback(
-    (env: SignalEnvelope, source: 'tab' | 'direct-peer') => {
+    (env: SignalEnvelope, source: 'tab' | 'direct-peer', dcPeerId?: string) => {
       const me = profileRef.current;
 
       if (
@@ -524,11 +642,52 @@ export function useLocalMesh({
         return;
       }
 
+      if (env.kind === 'dc:ping') {
+        if (dcPeerId && me) {
+          peerNamesRef.current.set(dcPeerId, {
+            name: sanitizeDisplayName(env.displayName),
+            channelId: env.channelId,
+            transport: 'direct-peer',
+          });
+          dcLastSeenRef.current.set(dcPeerId, Date.now());
+          rebuildConnectedPeerList();
+          const dc = dataChannelsRef.current.get(dcPeerId);
+          if (dc && dc.readyState === 'open') {
+            try {
+              dc.send(
+                JSON.stringify({
+                  kind: 'dc:pong',
+                  fromUid: me.userId,
+                  displayName: sanitizeDisplayName(me.displayName),
+                  channelId: activeChannelRef.current ?? env.channelId,
+                  ts: env.ts,
+                } satisfies SignalEnvelope)
+              );
+            } catch {
+              // Ignore
+            }
+          }
+        }
+        return;
+      }
+
+      if (env.kind === 'dc:pong') {
+        if (dcPeerId) {
+          peerNamesRef.current.set(dcPeerId, {
+            name: sanitizeDisplayName(env.displayName),
+            channelId: env.channelId,
+            transport: 'direct-peer',
+          });
+          dcLastSeenRef.current.set(dcPeerId, Date.now());
+          rebuildConnectedPeerList();
+        }
+        return;
+      }
+
       if (env.kind === 'voice:join') {
         if (me && env.participant.participantId === me.userId) return;
         upsertParticipant({ ...env.participant, transport: source, lastSeenAt: Date.now() });
 
-        // Respond with our own presence if we are in the same voice room
         if (me && activeChannelRef.current === env.participant.channelId) {
           broadcastEnvelope({
             kind: 'voice:update',
@@ -539,14 +698,17 @@ export function useLocalMesh({
             lastSeenAt: Date.now(),
           });
 
-          // Glare-free automatic offer initiation across tabs via BroadcastChannel
           if (
             source === 'tab' &&
             !knownPeersRef.current.has(env.participant.participantId) &&
             me.userId > env.participant.participantId
           ) {
             knownPeersRef.current.add(env.participant.participantId);
-            const pc = getOrCreatePeer(env.participant.channelId, env.participant.participantId, false);
+            const pc = getOrCreatePeer(
+              env.participant.channelId,
+              env.participant.participantId,
+              false
+            );
             void (async () => {
               try {
                 const offer = await pc.createOffer({ offerToReceiveAudio: true });
@@ -586,8 +748,7 @@ export function useLocalMesh({
       }
 
       if (env.kind === 'voice:leave') {
-        removeParticipant(env.participantId);
-        closePeer(env.participantId);
+        closePeer(env.participantId, true);
         return;
       }
 
@@ -648,11 +809,10 @@ export function useLocalMesh({
                 pendingIceRef.current.set(env.fromUid, q);
               }
             } else if (env.signalType === 'hangup') {
-              closePeer(env.fromUid);
-              removeParticipant(env.fromUid);
+              closePeer(env.fromUid, true);
             }
           } catch (err) {
-            console.warn('Local WebRTC signal error:', err);
+            console.warn('WebRTC signal error:', err);
           }
         })();
       }
@@ -662,7 +822,7 @@ export function useLocalMesh({
       closePeer,
       flushPendingIce,
       getOrCreatePeer,
-      removeParticipant,
+      rebuildConnectedPeerList,
       upsertParticipant,
     ]
   );
@@ -670,7 +830,7 @@ export function useLocalMesh({
   const handleIncomingRef = useRef(handleIncoming);
   handleIncomingRef.current = handleIncoming;
 
-  // Open BroadcastChannel for instant multi-tab sync
+  // BroadcastChannel setup — immediately announce leave on mount so refreshed tab clears stale state
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return;
     const bc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
@@ -680,41 +840,92 @@ export function useLocalMesh({
         handleIncomingRef.current(event.data, 'tab');
       }
     };
+    if (uid) {
+      bc.postMessage({
+        kind: 'voice:leave',
+        channelId: channelId ?? 'general',
+        participantId: uid,
+      } satisfies SignalEnvelope);
+    }
     return () => {
       bc.close();
       bcRef.current = null;
     };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uid]);
 
-  // Announce ping when switching channels to discover speakers in other tabs
   useEffect(() => {
     if (!channelId || !uid) return;
-    broadcastEnvelope({ kind: 'voice:ping', fromUid: uid, channelId });
-  }, [broadcastEnvelope, channelId, uid]);
+    bcRef.current?.postMessage({
+      kind: 'voice:ping',
+      fromUid: uid,
+      channelId,
+    } satisfies SignalEnvelope);
+  }, [channelId, uid]);
 
-  // Prune stale participants periodically
+  // Fast heartbeat for both same-device tabs and direct WebRTC DataChannel peers
   useEffect(() => {
-    const timer = window.setInterval(() => {
+    const tabTimer = window.setInterval(() => {
       const now = Date.now();
       setVoiceParticipants((prev) =>
-        prev.filter((p) => p.participantId === uid || now - p.lastSeenAt < STALE_MS)
+        prev.filter((p) => {
+          if (p.participantId === uid) return true;
+          if (p.transport === 'direct-peer') {
+            const dc = dataChannelsRef.current.get(p.participantId);
+            return Boolean(dc && dc.readyState === 'open');
+          }
+          return now - p.lastSeenAt < TAB_STALE_MS;
+        })
       );
       const currentChan = activeChannelRef.current;
       if (currentChan && uid) {
-        broadcastEnvelope({
+        bcRef.current?.postMessage({
           kind: 'voice:update',
           channelId: currentChan,
           participantId: uid,
           isMuted: isMutedRef.current,
           isDeafened: isDeafenedRef.current,
           lastSeenAt: now,
-        });
+        } satisfies SignalEnvelope);
       }
-    }, HEARTBEAT_MS);
-    return () => window.clearInterval(timer);
-  }, [broadcastEnvelope, uid]);
+    }, TAB_HEARTBEAT_MS);
+
+    const dcTimer = window.setInterval(() => {
+      const now = Date.now();
+      const me = profileRef.current;
+      dataChannelsRef.current.forEach((dc, peerId) => {
+        if (peerId.startsWith('pending_')) return;
+        const last = dcLastSeenRef.current.get(peerId) ?? now;
+        if (dc.readyState !== 'open' || now - last > DC_TIMEOUT_MS) {
+          closePeer(peerId, true);
+          return;
+        }
+        if (me) {
+          try {
+            dc.send(
+              JSON.stringify({
+                kind: 'dc:ping',
+                fromUid: me.userId,
+                displayName: sanitizeDisplayName(me.displayName),
+                channelId: activeChannelRef.current ?? 'general',
+                ts: now,
+              } satisfies SignalEnvelope)
+            );
+          } catch {
+            closePeer(peerId, true);
+          }
+        }
+      });
+    }, DC_PING_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(tabTimer);
+      window.clearInterval(dcTimer);
+    };
+  }, [closePeer, uid]);
 
   const leaveVoice = useCallback(async () => {
+    closePairingTransport();
     const chan = activeChannelRef.current;
     const currentUid = profileRef.current?.userId;
 
@@ -731,8 +942,15 @@ export function useLocalMesh({
       });
     }
 
-    Array.from(peersRef.current.keys()).forEach((id) => closePeer(id));
-    pendingManualOfferRef.current = null;
+    Array.from(peersRef.current.keys()).forEach((id) => closePeer(id, false));
+    if (pairPcRef.current) {
+      try {
+        pairPcRef.current.close();
+      } catch {
+        // Ignore
+      }
+      pairPcRef.current = null;
+    }
     knownPeersRef.current.clear();
 
     if (currentUid) detachAnalyser(currentUid);
@@ -747,15 +965,20 @@ export function useLocalMesh({
 
     activeChannelRef.current = null;
     setActiveVoiceChannelId(null);
+    setVoiceParticipants([]);
+    setConnectedPeers([]);
     setPttActive(false);
     setSpeakingIds(new Set());
-    if (currentUid) removeParticipant(currentUid);
+    setPairingPhase('idle');
+    setPairingCode('');
+    setPairingMessage(null);
     onVoiceStateChange?.(false);
-  }, [broadcastEnvelope, closePeer, detachAnalyser, onVoiceStateChange, removeParticipant]);
+  }, [broadcastEnvelope, closePairingTransport, closePeer, detachAnalyser, onVoiceStateChange]);
 
   const joinVoice = useCallback(async () => {
     if (!channelId || !profile) return;
     setVoiceError(null);
+    setPeerNotice(null);
     setIsJoining(true);
     try {
       if (activeChannelRef.current && activeChannelRef.current !== channelId) {
@@ -793,30 +1016,175 @@ export function useLocalMesh({
     upsertParticipant,
   ]);
 
-  // Manual copy-paste WebRTC Offer creation (for pairing two separate devices with zero servers!)
-  const createPeerInvite = useCallback(
-    async (useOptionalStun: boolean): Promise<string> => {
-      if (!channelId || !profile) throw new Error('Enter a channel first.');
-      setVoiceError(null);
-      const stream = await ensureLocalMic();
-      if (!stream) throw new Error('Microphone permission is required for voice pairing.');
+  // Promote a pending manual WebRTC connection once we know the peer's real UID & name
+  const promotePendingPeer = useCallback(
+    (pc: RTCPeerConnection, tempKey: string, remoteId: string, remoteName: string, chan: string) => {
+      peersRef.current.delete(tempKey);
+      peersRef.current.set(remoteId, pc);
+      const pendingDc = dataChannelsRef.current.get(tempKey);
+      if (pendingDc) {
+        dataChannelsRef.current.delete(tempKey);
+        wireDataChannel(remoteId, pendingDc, {
+          name: remoteName,
+          channelId: chan,
+          transport: 'direct-peer',
+        });
+      }
+      const pendingAudio = remoteAudiosRef.current.get(tempKey);
+      if (pendingAudio) {
+        remoteAudiosRef.current.delete(tempKey);
+        remoteAudiosRef.current.set(remoteId, pendingAudio);
+      }
+      attachPeerLifecycle(pc, remoteId);
+      upsertParticipant({
+        participantId: remoteId,
+        channelId: chan,
+        displayName: remoteName,
+        isMuted: false,
+        isDeafened: false,
+        joinedAt: Date.now(),
+        lastSeenAt: Date.now(),
+        transport: 'direct-peer',
+      });
+    },
+    [attachPeerLifecycle, upsertParticipant, wireDataChannel]
+  );
 
-      const pc = new RTCPeerConnection(buildRtcConfig(useOptionalStun));
+  // Start a 6-digit pairing session as HOST
+  const startSixDigitHost = useCallback(
+    async (useCrossDeviceRelay: boolean): Promise<string> => {
+      if (!channelId || !profile) throw new Error('Enter a channel first.');
+      cancelPairing();
+      setVoiceError(null);
+      setPeerNotice(null);
+      setPairingPhase('starting');
+      setPairingMessage('Starting microphone and generating 6-digit code…');
+
+      const stream = await ensureLocalMic();
+      if (!stream) {
+        setPairingPhase('error');
+        setPairingMessage('Microphone permission is required for voice pairing.');
+        throw new Error('Microphone permission is required for voice pairing.');
+      }
+
+      const code = generateSixDigitCode();
+      const topic = derivePairingTopic(code);
+      const localChannelName = `openline-pair-${code}`;
+      const pc = new RTCPeerConnection(buildRtcConfig(useCrossDeviceRelay));
+      const tempKey = `pending_${code}`;
+
+      pairPcRef.current = pc;
+      pairHandledAnswerRef.current = false;
+      pairPendingIceRef.current = [];
+      peersRef.current.set(tempKey, pc);
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+
       const dc = pc.createDataChannel('openline-chat');
-      const tempKey = `pending_${Date.now()}`;
-      wireDataChannel(tempKey, dc);
+      wireDataChannel(tempKey, dc, {
+        name: 'Peer',
+        channelId,
+        transport: 'direct-peer',
+      });
 
       pc.ontrack = (event) => {
         const [remoteStream] = event.streams;
-        if (remoteStream) wireRemoteAudio(tempKey, remoteStream);
+        if (remoteStream) {
+          const id = pairRemoteUidRef.current ?? tempKey;
+          wireRemoteAudio(id, remoteStream);
+        }
       };
+
+      const sendPairMsg = (msg: PairingRelayMessage) => {
+        try {
+          pairBcRef.current?.postMessage(msg);
+        } catch {
+          // Ignore
+        }
+        if (useCrossDeviceRelay) {
+          void publishRelayMessage(topic, msg).catch((err) => {
+            console.warn('Relay publish failed:', err);
+          });
+        }
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate && profileRef.current) {
+          sendPairMsg({
+            t: 'ice',
+            fromUid: profileRef.current.userId,
+            fromName: sanitizeDisplayName(profileRef.current.displayName),
+            channelId,
+            toUid: pairRemoteUidRef.current ?? undefined,
+            candidate: event.candidate.toJSON(),
+            ts: Date.now(),
+          });
+        }
+      };
+
+      const handlePairMsg = (msg: PairingRelayMessage) => {
+        if (!profileRef.current || msg.fromUid === profileRef.current.userId) return;
+        if (msg.t === 'answer' && msg.sdp && !pairHandledAnswerRef.current) {
+          pairHandledAnswerRef.current = true;
+          pairRemoteUidRef.current = msg.fromUid;
+          setPairingPhase('connecting');
+          setPairingMessage(`Connecting directly to ${sanitizeDisplayName(msg.fromName)}…`);
+          promotePendingPeer(
+            pc,
+            tempKey,
+            msg.fromUid,
+            sanitizeDisplayName(msg.fromName),
+            channelId
+          );
+          void (async () => {
+            try {
+              await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp as RTCSessionDescriptionInit));
+              for (const c of pairPendingIceRef.current) {
+                await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+              }
+              pairPendingIceRef.current = [];
+            } catch {
+              setPairingPhase('error');
+              setPairingMessage('Could not finish WebRTC handshake.');
+            }
+          })();
+        } else if (msg.t === 'ice' && msg.candidate && (!msg.toUid || msg.toUid === profileRef.current.userId)) {
+          if (pc.remoteDescription) {
+            void pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+          } else {
+            pairPendingIceRef.current.push(msg.candidate);
+          }
+        }
+      };
+
+      if (typeof BroadcastChannel !== 'undefined') {
+        const pairBc = new BroadcastChannel(localChannelName);
+        pairBcRef.current = pairBc;
+        pairBc.onmessage = (e: MessageEvent<PairingRelayMessage>) => {
+          if (e.data) handlePairMsg(e.data);
+        };
+      }
+
+      if (useCrossDeviceRelay) {
+        const sse = new EventSource(`${RELAY_BASE_URL}/${topic}/sse?since=10m`);
+        pairSseRef.current = sse;
+        sse.onmessage = (event) => {
+          try {
+            const envelope = JSON.parse(event.data) as { event?: string; message?: string };
+            if (envelope.event === 'message' && envelope.message) {
+              const payload = JSON.parse(envelope.message) as PairingRelayMessage;
+              handlePairMsg(payload);
+            }
+          } catch {
+            // Ignore keepalive/non-JSON
+          }
+        };
+        sse.onerror = () => {
+          // EventSource auto-reconnects; keep waiting cleanly
+        };
+      }
 
       const offer = await pc.createOffer({ offerToReceiveAudio: true });
       await pc.setLocalDescription(offer);
-      await waitForIceGathering(pc, 2500);
-
-      pendingManualOfferRef.current = { pc, channelId };
 
       if (!activeChannelRef.current) {
         activeChannelRef.current = channelId;
@@ -834,134 +1202,243 @@ export function useLocalMesh({
         onVoiceStateChange?.(true);
       }
 
-      const payload: ManualInvitePayload = {
-        v: 1,
-        mode: 'offer',
-        senderId: profile.userId,
-        senderName: sanitizeDisplayName(profile.displayName),
+      setPairingCode(code);
+      setPairingPhase('waiting');
+      setPairingMessage(
+        useCrossDeviceRelay
+          ? 'Waiting for the other device to enter this 6-digit code…'
+          : 'Waiting for another tab on this device to enter this 6-digit code…'
+      );
+
+      // Re-broadcast offer periodically while waiting so tabs/late joiners catch it
+      const offerMsg: PairingRelayMessage = {
+        t: 'offer',
+        fromUid: profile.userId,
+        fromName: sanitizeDisplayName(profile.displayName),
         channelId,
         sdp: pc.localDescription as RTCSessionDescriptionInit,
+        ts: Date.now(),
       };
-      return encodeInviteCode(payload);
-    },
-    [channelId, ensureLocalMic, onVoiceStateChange, profile, upsertParticipant, wireDataChannel, wireRemoteAudio]
-  );
+      sendPairMsg(offerMsg);
 
-  // Manual accept Offer code -> returns Answer code
-  const acceptPeerInvite = useCallback(
-    async (rawOfferCode: string, useOptionalStun: boolean): Promise<string> => {
-      if (!channelId || !profile) throw new Error('Enter a channel first.');
-      const decoded = decodeInviteCode<ManualInvitePayload>(rawOfferCode);
-      if (!decoded || decoded.v !== 1 || decoded.mode !== 'offer' || !decoded.sdp) {
-        throw new Error('Invalid invite code. Paste the full Offer code created by your peer.');
+      if (pairBcRef.current) {
+        const reannounce = () => {
+          if (pairBcRef.current && !pairHandledAnswerRef.current) {
+            pairBcRef.current.postMessage(offerMsg);
+            window.setTimeout(reannounce, 1500);
+          }
+        };
+        window.setTimeout(reannounce, 1500);
       }
 
+      return code;
+    },
+    [
+      cancelPairing,
+      channelId,
+      ensureLocalMic,
+      onVoiceStateChange,
+      profile,
+      promotePendingPeer,
+      upsertParticipant,
+      wireDataChannel,
+      wireRemoteAudio,
+    ]
+  );
+
+  // Join a 6-digit pairing session as JOINER
+  const joinWithSixDigitCode = useCallback(
+    async (rawCode: string, useCrossDeviceRelay: boolean): Promise<void> => {
+      const code = normalizeSixDigitCode(rawCode);
+      if (code.length !== 6) {
+        setPairingPhase('error');
+        setPairingMessage('Please enter all 6 digits.');
+        return;
+      }
+      if (!channelId || !profile) {
+        setPairingPhase('error');
+        setPairingMessage('Enter a channel first.');
+        return;
+      }
+
+      cancelPairing();
       setVoiceError(null);
+      setPeerNotice(null);
+      setPairingCode(code);
+      setPairingPhase('connecting');
+      setPairingMessage('Starting microphone and looking for that 6-digit code…');
+
       const stream = await ensureLocalMic();
-      if (!stream) throw new Error('Microphone permission is required for voice pairing.');
+      if (!stream) {
+        setPairingPhase('error');
+        setPairingMessage('Microphone permission is required for voice pairing.');
+        return;
+      }
 
-      const remoteId = decoded.senderId;
-      const pc = getOrCreatePeer(channelId, remoteId, useOptionalStun);
-      await pc.setRemoteDescription(new RTCSessionDescription(decoded.sdp));
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      await waitForIceGathering(pc, 2500);
+      const topic = derivePairingTopic(code);
+      const localChannelName = `openline-pair-${code}`;
+      pairHandledOfferRef.current = false;
+      pairPendingIceRef.current = [];
 
-      activeChannelRef.current = channelId;
-      setActiveVoiceChannelId(channelId);
-      upsertParticipant({
-        participantId: profile.userId,
-        channelId,
-        displayName: sanitizeDisplayName(profile.displayName),
-        isMuted: isMutedRef.current,
-        isDeafened: isDeafenedRef.current,
-        joinedAt: Date.now(),
-        lastSeenAt: Date.now(),
-        transport: 'direct-peer',
-      });
-      upsertParticipant({
-        participantId: remoteId,
-        channelId,
-        displayName: sanitizeDisplayName(decoded.senderName),
-        isMuted: false,
-        isDeafened: false,
-        joinedAt: Date.now(),
-        lastSeenAt: Date.now(),
-        transport: 'direct-peer',
-      });
-      onVoiceStateChange?.(true);
-
-      const response: ManualInvitePayload = {
-        v: 1,
-        mode: 'answer',
-        senderId: profile.userId,
-        senderName: sanitizeDisplayName(profile.displayName),
-        channelId,
-        sdp: pc.localDescription as RTCSessionDescriptionInit,
+      const sendPairMsg = (msg: PairingRelayMessage) => {
+        try {
+          pairBcRef.current?.postMessage(msg);
+        } catch {
+          // Ignore
+        }
+        if (useCrossDeviceRelay) {
+          void publishRelayMessage(topic, msg).catch((err) => {
+            console.warn('Relay publish failed:', err);
+          });
+        }
       };
-      return encodeInviteCode(response);
+
+      const handlePairMsg = (msg: PairingRelayMessage) => {
+        if (!profileRef.current || msg.fromUid === profileRef.current.userId) return;
+
+        if (msg.t === 'offer' && msg.sdp && !pairHandledOfferRef.current) {
+          pairHandledOfferRef.current = true;
+          const remoteId = msg.fromUid;
+          const remoteName = sanitizeDisplayName(msg.fromName);
+          pairRemoteUidRef.current = remoteId;
+          setPairingMessage(`Found ${remoteName}. Completing direct WebRTC connection…`);
+
+          const pc = getOrCreatePeer(channelId, remoteId, useCrossDeviceRelay);
+          pairPcRef.current = pc;
+          peerNamesRef.current.set(remoteId, {
+            name: remoteName,
+            channelId,
+            transport: 'direct-peer',
+          });
+          pc.onicecandidate = (event) => {
+            if (event.candidate && profileRef.current) {
+              sendPairMsg({
+                t: 'ice',
+                fromUid: profileRef.current.userId,
+                fromName: sanitizeDisplayName(profileRef.current.displayName),
+                channelId,
+                toUid: remoteId,
+                candidate: event.candidate.toJSON(),
+                ts: Date.now(),
+              });
+            }
+          };
+
+          if (!activeChannelRef.current) {
+            activeChannelRef.current = channelId;
+            setActiveVoiceChannelId(channelId);
+            upsertParticipant({
+              participantId: profile.userId,
+              channelId,
+              displayName: sanitizeDisplayName(profile.displayName),
+              isMuted: isMutedRef.current,
+              isDeafened: isDeafenedRef.current,
+              joinedAt: Date.now(),
+              lastSeenAt: Date.now(),
+              transport: 'direct-peer',
+            });
+            onVoiceStateChange?.(true);
+          }
+
+          upsertParticipant({
+            participantId: remoteId,
+            channelId,
+            displayName: remoteName,
+            isMuted: false,
+            isDeafened: false,
+            joinedAt: Date.now(),
+            lastSeenAt: Date.now(),
+            transport: 'direct-peer',
+          });
+
+          void (async () => {
+            try {
+              await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp as RTCSessionDescriptionInit));
+              for (const c of pairPendingIceRef.current) {
+                await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+              }
+              pairPendingIceRef.current = [];
+              const answer = await pc.createAnswer();
+              await pc.setLocalDescription(answer);
+              sendPairMsg({
+                t: 'answer',
+                fromUid: profileRef.current!.userId,
+                fromName: sanitizeDisplayName(profileRef.current!.displayName),
+                channelId,
+                toUid: remoteId,
+                sdp: pc.localDescription as RTCSessionDescriptionInit,
+                ts: Date.now(),
+              });
+            } catch {
+              setPairingPhase('error');
+              setPairingMessage('Could not accept that invite. Generate a new 6-digit code and try again.');
+            }
+          })();
+        } else if (
+          msg.t === 'ice' &&
+          msg.candidate &&
+          (!msg.toUid || msg.toUid === profileRef.current.userId)
+        ) {
+          const pc = pairPcRef.current;
+          if (pc && pc.remoteDescription) {
+            void pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+          } else {
+            pairPendingIceRef.current.push(msg.candidate);
+          }
+        }
+      };
+
+      if (typeof BroadcastChannel !== 'undefined') {
+        const pairBc = new BroadcastChannel(localChannelName);
+        pairBcRef.current = pairBc;
+        pairBc.onmessage = (e: MessageEvent<PairingRelayMessage>) => {
+          if (e.data) handlePairMsg(e.data);
+        };
+      }
+
+      if (useCrossDeviceRelay) {
+        const sse = new EventSource(`${RELAY_BASE_URL}/${topic}/sse?since=10m`);
+        pairSseRef.current = sse;
+        sse.onmessage = (event) => {
+          try {
+            const envelope = JSON.parse(event.data) as { event?: string; message?: string };
+            if (envelope.event === 'message' && envelope.message) {
+              const payload = JSON.parse(envelope.message) as PairingRelayMessage;
+              handlePairMsg(payload);
+            }
+          } catch {
+            // Ignore keepalive
+          }
+        };
+        sse.onerror = () => {
+          // Keeps listening
+        };
+      }
     },
-    [channelId, ensureLocalMic, getOrCreatePeer, onVoiceStateChange, profile, upsertParticipant]
+    [cancelPairing, channelId, ensureLocalMic, getOrCreatePeer, onVoiceStateChange, profile, upsertParticipant]
   );
 
-  // Complete pairing with Answer code
-  const completePeerInvite = useCallback(
-    async (rawAnswerCode: string): Promise<string> => {
-      const pending = pendingManualOfferRef.current;
-      if (!pending) {
-        throw new Error('Create an invite code first before pasting an answer code.');
-      }
-      const decoded = decodeInviteCode<ManualInvitePayload>(rawAnswerCode);
-      if (!decoded || decoded.v !== 1 || decoded.mode !== 'answer' || !decoded.sdp) {
-        throw new Error('Invalid answer code. Paste the full Answer code sent back by your peer.');
-      }
-
-      const { pc, channelId: targetChan } = pending;
-      const remoteId = decoded.senderId;
-
-      // Promote pending temporary peer entries to the peer's real ID
-      peersRef.current.set(remoteId, pc);
-      for (const [k, dc] of Array.from(dataChannelsRef.current.entries())) {
-        if (k.startsWith('pending_')) {
-          dataChannelsRef.current.delete(k);
-          wireDataChannel(remoteId, dc);
+  const disconnectPeer = useCallback(
+    (peerId: string) => {
+      const me = profileRef.current;
+      const dc = dataChannelsRef.current.get(peerId);
+      if (dc && dc.readyState === 'open' && me) {
+        try {
+          dc.send(
+            JSON.stringify({
+              kind: 'voice:leave',
+              channelId: activeChannelRef.current ?? 'general',
+              participantId: me.userId,
+            } satisfies SignalEnvelope)
+          );
+        } catch {
+          // Ignore
         }
       }
-      for (const [k, el] of Array.from(remoteAudiosRef.current.entries())) {
-        if (k.startsWith('pending_')) {
-          remoteAudiosRef.current.delete(k);
-          remoteAudiosRef.current.set(remoteId, el);
-        }
-      }
-      pc.onconnectionstatechange = () => {
-        const s = pc.connectionState;
-        if (s === 'connected') {
-          setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'connected' }));
-        } else if (s === 'failed') {
-          setPeerStatuses((prev) => ({ ...prev, [remoteId]: 'failed' }));
-        } else if (s === 'closed') {
-          closePeer(remoteId);
-        }
-      };
-
-      await pc.setRemoteDescription(new RTCSessionDescription(decoded.sdp));
-      pendingManualOfferRef.current = null;
-      syncDataPeerList();
-
-      upsertParticipant({
-        participantId: remoteId,
-        channelId: targetChan,
-        displayName: sanitizeDisplayName(decoded.senderName),
-        isMuted: false,
-        isDeafened: false,
-        joinedAt: Date.now(),
-        lastSeenAt: Date.now(),
-        transport: 'direct-peer',
-      });
-
-      return sanitizeDisplayName(decoded.senderName);
+      closePeer(peerId, false);
+      setPeerNotice('Peer disconnected.');
     },
-    [closePeer, syncDataPeerList, upsertParticipant, wireDataChannel]
+    [closePeer]
   );
 
   const switchInputDevice = useCallback(
@@ -1072,14 +1549,22 @@ export function useLocalMesh({
     };
   }, [activeVoiceChannelId, pushToTalk]);
 
-  // Cleanup on unload / unmount
+  // Clean shutdown on refresh / tab close so remote peers immediately clear the link
   useEffect(() => {
     const onUnload = () => {
       const chan = activeChannelRef.current;
       const currentUid = profileRef.current?.userId;
+      closePairingTransport();
       if (chan && currentUid) {
         broadcastEnvelope({ kind: 'voice:leave', channelId: chan, participantId: currentUid });
       }
+      peersRef.current.forEach((pc) => {
+        try {
+          pc.close();
+        } catch {
+          // Ignore
+        }
+      });
     };
     window.addEventListener('beforeunload', onUnload);
     window.addEventListener('pagehide', onUnload);
@@ -1106,12 +1591,16 @@ export function useLocalMesh({
     pushToTalk,
     pttActive,
     voiceError,
+    peerNotice,
     speakingIds,
     peerStatuses,
     peerVolumes,
     inputDevices,
     selectedInputId,
-    connectedDataPeers,
+    connectedPeers,
+    pairingCode,
+    pairingPhase,
+    pairingMessage,
     broadcastEnvelope,
     joinVoice,
     leaveVoice,
@@ -1120,9 +1609,11 @@ export function useLocalMesh({
     setPushToTalk,
     setPeerVolume,
     switchInputDevice,
-    createPeerInvite,
-    acceptPeerInvite,
-    completePeerInvite,
+    startSixDigitHost,
+    joinWithSixDigitCode,
+    cancelPairing,
+    disconnectPeer,
     clearVoiceError: () => setVoiceError(null),
+    clearPeerNotice: () => setPeerNotice(null),
   };
 }

@@ -468,9 +468,9 @@ export function ChatWorkspace({
           >
             <Link2 className="w-3.5 h-3.5 shrink-0" />
             Pair another device
-            {mesh.connectedDataPeers.length > 0 && (
+            {mesh.connectedPeers.length > 0 && (
               <span className="ml-auto font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                {mesh.connectedDataPeers.length}
+                {mesh.connectedPeers.length}
               </span>
             )}
           </button>
@@ -684,6 +684,7 @@ export function ChatWorkspace({
               pushToTalk={mesh.pushToTalk}
               pttActive={mesh.pttActive}
               voiceError={mesh.voiceError}
+              peerNotice={mesh.peerNotice}
               speakingIds={mesh.speakingIds}
               peerStatuses={mesh.peerStatuses}
               peerVolumes={mesh.peerVolumes}
@@ -698,6 +699,7 @@ export function ChatWorkspace({
               onPeerVolumeChange={mesh.setPeerVolume}
               onInputDeviceChange={(id) => void mesh.switchInputDevice(id)}
               onDismissError={mesh.clearVoiceError}
+              onDismissNotice={mesh.clearPeerNotice}
             />
 
             <div className="flex-1 overflow-y-auto chat-scroll px-4 sm:px-6 py-5">
@@ -1051,9 +1053,14 @@ export function ChatWorkspace({
 
       {showPairModal && (
         <PairDeviceModal
-          onCreateInvite={mesh.createPeerInvite}
-          onAcceptInvite={mesh.acceptPeerInvite}
-          onCompleteInvite={mesh.completePeerInvite}
+          pairingCode={mesh.pairingCode}
+          pairingPhase={mesh.pairingPhase}
+          pairingMessage={mesh.pairingMessage}
+          connectedPeers={mesh.connectedPeers}
+          onStartHost={mesh.startSixDigitHost}
+          onJoinCode={mesh.joinWithSixDigitCode}
+          onCancelPairing={mesh.cancelPairing}
+          onDisconnectPeer={mesh.disconnectPeer}
           onClose={() => setShowPairModal(false)}
         />
       )}

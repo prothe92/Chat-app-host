@@ -25,6 +25,7 @@ interface VoiceStageProps {
   pushToTalk: boolean;
   pttActive: boolean;
   voiceError: string | null;
+  peerNotice: string | null;
   speakingIds: Set<string>;
   peerStatuses: Record<string, PeerConnectionStatus>;
   peerVolumes: Record<string, number>;
@@ -39,6 +40,7 @@ interface VoiceStageProps {
   onPeerVolumeChange: (peerId: string, volume: number) => void;
   onInputDeviceChange: (deviceId: string) => void;
   onDismissError: () => void;
+  onDismissNotice: () => void;
 }
 
 export function VoiceStage({
@@ -52,6 +54,7 @@ export function VoiceStage({
   pushToTalk,
   pttActive,
   voiceError,
+  peerNotice,
   speakingIds,
   peerStatuses,
   peerVolumes,
@@ -66,8 +69,10 @@ export function VoiceStage({
   onPeerVolumeChange,
   onInputDeviceChange,
   onDismissError,
+  onDismissNotice,
 }: VoiceStageProps) {
-  const showStage = isInVoiceThisChannel || participants.length > 0 || Boolean(voiceError);
+  const showStage =
+    isInVoiceThisChannel || participants.length > 0 || Boolean(voiceError) || Boolean(peerNotice);
   if (!showStage) return null;
 
   return (
@@ -135,6 +140,20 @@ export function VoiceStage({
         </div>
       )}
 
+      {peerNotice && !voiceError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-600 dark:text-slate-300">
+          <span>{peerNotice}</span>
+          <button
+            type="button"
+            onClick={onDismissNotice}
+            className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+            aria-label="Dismiss notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {participants.length > 0 && (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
           {participants.map((p) => {
@@ -158,13 +177,11 @@ export function VoiceStage({
                   : isSpeaking
                     ? 'Speaking'
                     : 'Connected'
-                : connStatus === 'failed'
-                  ? 'Connection failed'
+                : connStatus === 'failed' || connStatus === 'disconnected'
+                  ? 'Disconnected'
                   : isInVoiceThisChannel
                     ? 'Connecting…'
-                    : p.transport === 'direct-peer'
-                      ? 'Paired peer'
-                      : 'In tab';
+                    : 'In tab';
 
             return (
               <div

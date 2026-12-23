@@ -76,36 +76,49 @@ export function getAvatarTone(seed: string): string {
   return AVATAR_TONES[hash % AVATAR_TONES.length];
 }
 
-export function encodeInviteCode(payload: object): string {
-  const json = JSON.stringify(payload);
-  const bytes = new TextEncoder().encode(json);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-export function decodeInviteCode<T>(raw: string): T | null {
-  try {
-    const cleaned = raw.trim().replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
-    const padded = cleaned + '='.repeat((4 - (cleaned.length % 4)) % 4);
-    const binary = atob(padded);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const json = new TextDecoder().decode(bytes);
-    return JSON.parse(json) as T;
-  } catch {
-    return null;
-  }
-}
-
 export function generateLocalId(prefix = 'id'): string {
   const rand =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
       : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
   return `${prefix}_${rand}`;
+}
+
+export function generateSixDigitCode(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    return String(buf[0] % 1000000).padStart(6, '0');
+  }
+  return String(Math.floor(Math.random() * 1000000)).padStart(6, '0');
+}
+
+export function normalizeSixDigitCode(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, 6);
+}
+
+export function formatSixDigitCode(code: string): string {
+  const digits = normalizeSixDigitCode(code);
+  if (digits.length <= 3) return digits;
+  return `${digits.slice(0, 3)} ${digits.slice(3)}`;
+}
+
+// Fast deterministic hash for ephemeral 6-digit pairing relay topics (expires every 2 hours UTC)
+export function derivePairingTopic(rawCode: string, hourBucketOffset = 0): string {
+  const code = normalizeSixDigitCode(rawCode);
+  const bucket = Math.floor(Date.now() / (2 * 60 * 60 * 1000)) + hourBucketOffset;
+  const input = `openline-pair-v2:${code}:${bucket}`;
+  let h1 = 0xdeadbeef ^ input.length;
+  let h2 = 0x41c6ce57 ^ input.length;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  const hex =
+    ((h2 >>> 0).toString(16).padStart(8, '0')) +
+    ((h1 >>> 0).toString(16).padStart(8, '0'));
+  return `ol2_${hex}`;
 }

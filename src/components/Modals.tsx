@@ -1,7 +1,11 @@
 import { useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
-import { Check, Copy, Download, Upload, X } from 'lucide-react';
+import { Check, Copy, Download, Link2Off, Upload, X } from 'lucide-react';
+import type { PairingPhase } from '../hooks/useVoiceChat';
+import type { ConnectedPeerInfo } from '../lib/types';
 import {
+  formatSixDigitCode,
   isValidChannelSlug,
+  normalizeSixDigitCode,
   slugifyChannel,
   VALIDATION,
 } from '../lib/validation';
@@ -23,7 +27,7 @@ function ModalShell({ title, onClose, children }: ModalShellProps) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl overflow-hidden max-h-[90vh] flex flex-col">
+      <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl overflow-hidden max-h-[90vh] flex flex-col">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
           <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
             {title}
@@ -201,32 +205,39 @@ export function ProfileModal({ currentName, onClose, onSave }: ProfileModalProps
 }
 
 interface PairDeviceModalProps {
-  onCreateInvite: (useOptionalStun: boolean) => Promise<string>;
-  onAcceptInvite: (offerCode: string, useOptionalStun: boolean) => Promise<string>;
-  onCompleteInvite: (answerCode: string) => Promise<string>;
+  pairingCode: string;
+  pairingPhase: PairingPhase;
+  pairingMessage: string | null;
+  connectedPeers: ConnectedPeerInfo[];
+  onStartHost: (useCrossDeviceRelay: boolean) => Promise<string>;
+  onJoinCode: (code: string, useCrossDeviceRelay: boolean) => Promise<void>;
+  onCancelPairing: () => void;
+  onDisconnectPeer: (peerId: string) => void;
   onClose: () => void;
 }
 
 export function PairDeviceModal({
-  onCreateInvite,
-  onAcceptInvite,
-  onCompleteInvite,
+  pairingCode,
+  pairingPhase,
+  pairingMessage,
+  connectedPeers,
+  onStartHost,
+  onJoinCode,
+  onCancelPairing,
+  onDisconnectPeer,
   onClose,
 }: PairDeviceModalProps) {
   const [tab, setTab] = useState<'host' | 'join'>('host');
-  const [useStun, setUseStun] = useState(false);
-  const [offerCode, setOfferCode] = useState('');
-  const [answerInput, setAnswerInput] = useState('');
-  const [joinOfferInput, setJoinOfferInput] = useState('');
-  const [generatedAnswer, setGeneratedAnswer] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [useCrossDevice, setUseCrossDevice] = useState(true);
+  const [codeInput, setCodeInput] = useState('');
   const [copied, setCopied] = useState(false);
 
-  const copyCode = async (text: string) => {
+  const busy = pairingPhase === 'starting' || pairingPhase === 'connecting';
+
+  const copyDigits = async () => {
+    if (!pairingCode) return;
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(pairingCode);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -234,66 +245,27 @@ export function PairDeviceModal({
     }
   };
 
-  const handleCreateOffer = async () => {
-    setBusy(true);
-    setError(null);
-    setStatusMsg(null);
-    try {
-      const code = await onCreateInvite(useStun);
-      setOfferCode(code);
-      setStatusMsg('Send this offer code to your peer, then paste their answer code below.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not create invite code.');
-    } finally {
-      setBusy(false);
-    }
+  const handleJoinSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void onJoinCode(codeInput, useCrossDevice);
   };
 
-  const handleComplete = async () => {
-    if (!answerInput.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const peerName = await onCompleteInvite(answerInput);
-      setStatusMsg(`Direct WebRTC voice and text link started with ${peerName}.`);
-      setAnswerInput('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not complete connection.');
-    } finally {
-      setBusy(false);
+  const handleClose = () => {
+    if (pairingPhase === 'waiting' || pairingPhase === 'starting' || pairingPhase === 'connecting') {
+      onCancelPairing();
     }
-  };
-
-  const handleAccept = async () => {
-    if (!joinOfferInput.trim()) return;
-    setBusy(true);
-    setError(null);
-    setStatusMsg(null);
-    try {
-      const code = await onAcceptInvite(joinOfferInput, useStun);
-      setGeneratedAnswer(code);
-      setStatusMsg('Send this answer code back to your peer to finish connecting.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not accept invite code.');
-    } finally {
-      setBusy(false);
-    }
+    onClose();
   };
 
   return (
-    <ModalShell title="Pair another device directly" onClose={onClose}>
+    <ModalShell title="Pair with a 6-digit code" onClose={handleClose}>
       <div className="space-y-4">
-        <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-          Connect two separate browsers directly over WebRTC for live microphone voice and synced text—no server required. Tabs on this same device already connect automatically.
-        </p>
-
         <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
           <button
             type="button"
             onClick={() => {
+              onCancelPairing();
               setTab('host');
-              setError(null);
-              setStatusMsg(null);
             }}
             className={`flex-1 px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
               tab === 'host'
@@ -301,14 +273,13 @@ export function PairDeviceModal({
                 : 'text-slate-600 dark:text-slate-400'
             }`}
           >
-            1. Create invite
+            Get a code
           </button>
           <button
             type="button"
             onClick={() => {
+              onCancelPairing();
               setTab('join');
-              setError(null);
-              setStatusMsg(null);
             }}
             className={`flex-1 px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
               tab === 'join'
@@ -316,128 +287,148 @@ export function PairDeviceModal({
                 : 'text-slate-600 dark:text-slate-400'
             }`}
           >
-            2. Join with invite
+            Enter a code
           </button>
         </div>
 
         <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
           <input
             type="checkbox"
-            checked={useStun}
-            onChange={(e) => setUseStun(e.target.checked)}
+            checked={useCrossDevice}
+            onChange={(e) => {
+              onCancelPairing();
+              setUseCrossDevice(e.target.checked);
+            }}
             className="mt-0.5 rounded accent-blue-600"
           />
           <span>
-            Optional: include public STUN helper for connecting across different home networks (off by default to keep zero external requests).
+            Enable cross-device pairing (uses a temporary handshake relay &amp; STUN only while matching the 6 digits; voice and chat stream directly peer-to-peer afterward). Uncheck for same-device tabs only.
           </span>
         </label>
 
         {tab === 'host' ? (
           <div className="space-y-3">
-            <button
-              type="button"
-              onClick={() => void handleCreateOffer()}
-              disabled={busy}
-              className="w-full px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-medium transition-colors cursor-pointer"
-            >
-              {busy ? 'Generating offer code…' : offerCode ? 'Regenerate offer code' : 'Generate offer code'}
-            </button>
-
-            {offerCode && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300">
-                  <span>Your offer code</span>
+            {pairingCode && pairingPhase !== 'idle' && pairingPhase !== 'error' ? (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-5 text-center space-y-3">
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  Share this 6-digit code
+                </div>
+                <div className="font-mono text-4xl font-semibold tracking-[0.18em] text-slate-900 dark:text-white tabular-nums">
+                  {formatSixDigitCode(pairingCode)}
+                </div>
+                <div className="flex items-center justify-center gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => void copyCode(offerCode)}
-                    className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                    onClick={() => void copyDigits()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
                   >
-                    {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copied ? 'Copied' : 'Copy'}
+                    {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copied ? 'Copied' : 'Copy code'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onCancelPairing}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    Cancel
                   </button>
                 </div>
-                <textarea
-                  readOnly
-                  value={offerCode}
-                  rows={3}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-2 font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all"
-                />
               </div>
-            )}
-
-            {offerCode && (
-              <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Paste answer code from your peer
-                </label>
-                <textarea
-                  value={answerInput}
-                  onChange={(e) => setAnswerInput(e.target.value)}
-                  rows={3}
-                  placeholder="Paste the answer code here…"
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 p-2 font-mono text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleComplete()}
-                  disabled={busy || !answerInput.trim()}
-                  className="w-full px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-medium transition-colors cursor-pointer"
-                >
-                  Complete connection
-                </button>
-              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void onStartHost(useCrossDevice).catch(() => {})}
+                disabled={busy}
+                className="w-full px-4 py-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
+              >
+                {busy ? 'Creating code…' : 'Generate 6-digit code'}
+              </button>
             )}
           </div>
         ) : (
-          <div className="space-y-3">
+          <form onSubmit={handleJoinSubmit} className="space-y-3">
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Paste offer code from host
+              <label
+                htmlFor="pair-code-input"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Enter the 6-digit code from the other device
               </label>
-              <textarea
-                value={joinOfferInput}
-                onChange={(e) => setJoinOfferInput(e.target.value)}
-                rows={3}
-                placeholder="Paste the offer code here…"
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 p-2 font-mono text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              <input
+                id="pair-code-input"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                value={codeInput}
+                onChange={(e) => setCodeInput(normalizeSixDigitCode(e.target.value))}
+                placeholder="123456"
+                maxLength={6}
+                autoFocus
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-3 text-center font-mono text-2xl font-semibold tracking-[0.25em] text-slate-900 dark:text-slate-100 placeholder:text-slate-300 dark:placeholder:text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500 tabular-nums"
               />
             </div>
 
             <button
-              type="button"
-              onClick={() => void handleAccept()}
-              disabled={busy || !joinOfferInput.trim()}
-              className="w-full px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-medium transition-colors cursor-pointer"
+              type="submit"
+              disabled={busy || codeInput.length !== 6}
+              className="w-full px-4 py-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-semibold transition-colors cursor-pointer"
             >
-              {busy ? 'Creating answer code…' : 'Create answer code'}
+              {busy ? 'Connecting…' : 'Connect'}
             </button>
-
-            {generatedAnswer && (
-              <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
-                <div className="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300">
-                  <span>Send this answer code back</span>
-                  <button
-                    type="button"
-                    onClick={() => void copyCode(generatedAnswer)}
-                    className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
-                  >
-                    {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copied ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-                <textarea
-                  readOnly
-                  value={generatedAnswer}
-                  rows={3}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-2 font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all"
-                />
-              </div>
-            )}
-          </div>
+          </form>
         )}
 
-        {error && <p className="text-xs text-rose-600 dark:text-rose-400">{error}</p>}
-        {statusMsg && <p className="text-xs text-emerald-700 dark:text-emerald-400">{statusMsg}</p>}
+        {pairingMessage && (
+          <p
+            className={`text-xs leading-relaxed ${
+              pairingPhase === 'error'
+                ? 'text-rose-600 dark:text-rose-400'
+                : pairingPhase === 'connected'
+                  ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                  : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            {pairingMessage}
+          </p>
+        )}
+
+        <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Live connected peers ·{' '}
+            <span className="font-mono tabular-nums">{connectedPeers.length}</span>
+          </div>
+          {connectedPeers.length === 0 ? (
+            <p className="text-xs text-slate-400 dark:text-slate-500">
+              No devices are currently linked. Refreshing always clears live links.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {connectedPeers.map((peer) => (
+                <div
+                  key={peer.peerId}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {peer.displayName}
+                    </div>
+                    <div className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                      Connected
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onDisconnectPeer(peer.peerId)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 cursor-pointer shrink-0"
+                  >
+                    <Link2Off className="w-3.5 h-3.5" />
+                    Disconnect
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </ModalShell>
   );
@@ -488,10 +479,10 @@ export function HostInfoModal({
   };
 
   return (
-    <ModalShell title="Self-contained storage & backup" onClose={onClose}>
+    <ModalShell title="Local storage & backup" onClose={onClose}>
       <div className="space-y-4 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
         <p>
-          Openline runs completely inside this single HTML file with zero external services, databases, fonts, or sign-in providers. Channels and messages stay in this browser&apos;s local storage, sync live across open tabs via BroadcastChannel, and pair across devices using WebRTC invite codes.
+          Channels and messages stay saved in this browser&apos;s local storage and sync across open tabs via BroadcastChannel. Refreshing the page intentionally disconnects live voice and paired peers so you never see stale links.
         </p>
 
         <div className="flex flex-wrap gap-2">

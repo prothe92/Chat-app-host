@@ -45,7 +45,15 @@ export interface VoiceParticipant {
   transport: 'tab' | 'direct-peer';
 }
 
-export type PeerConnectionStatus = 'connecting' | 'connected' | 'failed';
+export interface ConnectedPeerInfo {
+  peerId: string;
+  displayName: string;
+  channelId: string;
+  transport: 'tab' | 'direct-peer';
+  status: PeerConnectionStatus;
+}
+
+export type PeerConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'failed';
 
 export type SignalEnvelope =
   | { kind: 'channel:upsert'; channel: Channel }
@@ -53,9 +61,18 @@ export type SignalEnvelope =
   | { kind: 'message:update'; channelId: string; id: string; text: string; updatedAt: number }
   | { kind: 'message:delete'; channelId: string; id: string }
   | { kind: 'voice:join'; participant: VoiceParticipant }
-  | { kind: 'voice:update'; channelId: string; participantId: string; isMuted: boolean; isDeafened: boolean; lastSeenAt: number }
+  | {
+      kind: 'voice:update';
+      channelId: string;
+      participantId: string;
+      isMuted: boolean;
+      isDeafened: boolean;
+      lastSeenAt: number;
+    }
   | { kind: 'voice:leave'; channelId: string; participantId: string }
   | { kind: 'voice:ping'; fromUid: string; channelId: string }
+  | { kind: 'dc:ping'; fromUid: string; displayName: string; channelId: string; ts: number }
+  | { kind: 'dc:pong'; fromUid: string; displayName: string; channelId: string; ts: number }
   | {
       kind: 'rtc:signal';
       channelId: string;
@@ -66,13 +83,15 @@ export type SignalEnvelope =
       candidate?: RTCIceCandidateInit;
     };
 
-export interface ManualInvitePayload {
-  v: 1;
-  mode: 'offer' | 'answer';
-  senderId: string;
-  senderName: string;
+export interface PairingRelayMessage {
+  t: 'offer' | 'answer' | 'ice' | 'bye';
+  fromUid: string;
+  fromName: string;
   channelId: string;
-  sdp: RTCSessionDescriptionInit;
+  toUid?: string;
+  sdp?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+  ts: number;
 }
 
 export const STARTER_CHANNELS: Channel[] = [
