@@ -1,0 +1,322 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public chat identity profile for an authenticated participant (no PII such as email or phone).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Public nickname shown beside chat messages and voice tiles."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional HTTPS avatar URL or empty string."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "away", "in-voice"],
+          "description": "Current user availability status."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update."
+        }
+      },
+      "required": ["userId", "displayName", "photoURL", "status", "updatedAt"]
+    },
+    "Channel": {
+      "title": "Channel",
+      "description": "Public text and VoIP voice room channel.",
+      "type": "object",
+      "properties": {
+        "channelId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9][a-z0-9\\-]*$",
+          "description": "URL-safe slug matching document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Human-readable channel title."
+        },
+        "topic": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "Short channel description or topic."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who created the channel."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Always true for public rooms."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of channel creation."
+        }
+      },
+      "required": ["channelId", "name", "topic", "createdBy", "isPublic", "createdAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Public text message inside a channel.",
+      "type": "object",
+      "properties": {
+        "channelId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9][a-z0-9\\-]*$",
+          "description": "Parent channel slug."
+        },
+        "senderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the message author."
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Public display name snapshot of the sender."
+        },
+        "senderPhoto": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional HTTPS avatar URL or empty string."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "Plain-text message body."
+        },
+        "replyToId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Referenced message ID when replying, or empty string."
+        },
+        "replySenderName": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Sender name of the replied-to message, or empty string."
+        },
+        "replyPreview": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Truncated snippet of the replied-to message, or empty string."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Always true for public room messages."
+        },
+        "isEdited": {
+          "type": "boolean",
+          "description": "True if the author edited the message."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of message creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "channelId",
+        "senderId",
+        "senderName",
+        "senderPhoto",
+        "text",
+        "replyToId",
+        "replySenderName",
+        "replyPreview",
+        "isPublic",
+        "isEdited",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VoiceParticipant": {
+      "title": "VoiceParticipant",
+      "description": "Live presence record for a user connected to a channel's VoIP voice mesh.",
+      "type": "object",
+      "properties": {
+        "participantId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID matching the document ID."
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9][a-z0-9\\-]*$",
+          "description": "Parent channel slug."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Public display name shown on the voice stage."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional HTTPS avatar URL or empty string."
+        },
+        "isMuted": {
+          "type": "boolean",
+          "description": "Whether the participant's microphone is muted."
+        },
+        "isDeafened": {
+          "type": "boolean",
+          "description": "Whether incoming audio is muted locally."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "True while the user is connected to the voice room."
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user joined voice."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp heartbeat for stale-peer pruning."
+        }
+      },
+      "required": [
+        "participantId",
+        "channelId",
+        "displayName",
+        "photoURL",
+        "isMuted",
+        "isDeafened",
+        "isActive",
+        "joinedAt",
+        "lastSeenAt"
+      ]
+    },
+    "VoiceSignal": {
+      "title": "VoiceSignal",
+      "description": "Point-to-point WebRTC signaling envelope (SDP offer/answer or ICE candidate) between two voice peers.",
+      "type": "object",
+      "properties": {
+        "channelId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9][a-z0-9\\-]*$",
+          "description": "Parent channel slug."
+        },
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Sender peer UID."
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Intended recipient peer UID."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["offer", "answer", "candidate", "hangup"],
+          "description": "WebRTC signal message kind."
+        },
+        "sdp": {
+          "type": "string",
+          "maxLength": 16000,
+          "description": "Session description text for offer/answer signals."
+        },
+        "candidate": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "ICE candidate string."
+        },
+        "sdpMid": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ICE candidate sdpMid value."
+        },
+        "sdpMLineIndex": {
+          "type": "integer",
+          "description": "ICE candidate sdpMLineIndex value (-1 when unused)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of signal creation."
+        }
+      },
+      "required": [
+        "channelId",
+        "fromUid",
+        "toUid",
+        "type",
+        "sdp",
+        "candidate",
+        "sdpMid",
+        "sdpMLineIndex",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public chat profile documents keyed by Auth UID without PII."
+    },
+    "/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "Public messaging and voice channels."
+    },
+    "/channels/{channelId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Real-time text messages within a public channel."
+    },
+    "/channels/{channelId}/voiceParticipants/{participantId}": {
+      "schema": { "$ref": "#/entities/VoiceParticipant" },
+      "description": "Active WebRTC VoIP voice room participants for a channel."
+    },
+    "/channels/{channelId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/VoiceSignal" },
+      "description": "Directed WebRTC SDP and ICE signaling envelopes between peers."
+    }
+  }
+}

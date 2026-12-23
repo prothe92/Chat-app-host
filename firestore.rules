@@ -1,0 +1,263 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(id) {
+      return id is string && id.size() >= 2 && id.size() <= 48 && id.matches('^[a-z0-9][a-z0-9\\-]*$');
+    }
+
+    function isValidPhotoUrl(url) {
+      return url is string && url.size() <= 500 && (url == '' || url.matches('^https://.*'));
+    }
+
+    function channelExists(channelId) {
+      return exists(/databases/$(database)/documents/channels/$(channelId));
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['userId', 'displayName', 'photoURL', 'status', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'displayName', 'photoURL', 'status', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && isValidPhotoUrl(data.photoURL)
+        && data.status is string && data.status in ['online', 'away', 'in-voice']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChannel(data) {
+      return data.keys().hasAll(['channelId', 'name', 'topic', 'createdBy', 'isPublic', 'createdAt'])
+        && data.keys().hasOnly(['channelId', 'name', 'topic', 'createdBy', 'isPublic', 'createdAt'])
+        && isValidSlug(data.channelId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 40
+        && data.topic is string && data.topic.size() <= 140
+        && isValidId(data.createdBy)
+        && data.isPublic is bool && data.isPublic == true
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll([
+          'channelId', 'senderId', 'senderName', 'senderPhoto', 'text',
+          'replyToId', 'replySenderName', 'replyPreview',
+          'isPublic', 'isEdited', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'channelId', 'senderId', 'senderName', 'senderPhoto', 'text',
+          'replyToId', 'replySenderName', 'replyPreview',
+          'isPublic', 'isEdited', 'createdAt', 'updatedAt'
+        ])
+        && isValidSlug(data.channelId)
+        && isValidId(data.senderId)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 40
+        && isValidPhotoUrl(data.senderPhoto)
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 2000
+        && data.replyToId is string && data.replyToId.size() <= 128
+        && data.replySenderName is string && data.replySenderName.size() <= 40
+        && data.replyPreview is string && data.replyPreview.size() <= 120
+        && data.isPublic is bool && data.isPublic == true
+        && data.isEdited is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVoiceParticipant(data) {
+      return data.keys().hasAll([
+          'participantId', 'channelId', 'displayName', 'photoURL',
+          'isMuted', 'isDeafened', 'isActive', 'joinedAt', 'lastSeenAt'
+        ])
+        && data.keys().hasOnly([
+          'participantId', 'channelId', 'displayName', 'photoURL',
+          'isMuted', 'isDeafened', 'isActive', 'joinedAt', 'lastSeenAt'
+        ])
+        && isValidId(data.participantId)
+        && isValidSlug(data.channelId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && isValidPhotoUrl(data.photoURL)
+        && data.isMuted is bool
+        && data.isDeafened is bool
+        && data.isActive is bool
+        && data.joinedAt is timestamp
+        && data.lastSeenAt is timestamp;
+    }
+
+    function isValidVoiceSignal(data) {
+      return data.keys().hasAll([
+          'channelId', 'fromUid', 'toUid', 'type',
+          'sdp', 'candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'channelId', 'fromUid', 'toUid', 'type',
+          'sdp', 'candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'
+        ])
+        && isValidSlug(data.channelId)
+        && isValidId(data.fromUid)
+        && isValidId(data.toUid)
+        && data.type is string && data.type in ['offer', 'answer', 'candidate', 'hangup']
+        && data.sdp is string && data.sdp.size() <= 16000
+        && data.candidate is string && data.candidate.size() <= 2000
+        && data.sdpMid is string && data.sdpMid.size() <= 64
+        && data.sdpMLineIndex is int && data.sdpMLineIndex >= -1 && data.sdpMLineIndex <= 32
+        && data.createdAt is timestamp;
+    }
+
+    // Public chat profiles (no PII stored)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUser(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUser(incoming())
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'status', 'updatedAt']);
+      allow delete: if isVerified()
+        && isValidId(userId)
+        && existing().userId == request.auth.uid;
+    }
+
+    // Public channels
+    match /channels/{channelId} {
+      allow get: if isSignedIn() && isValidSlug(channelId) && resource.data.isPublic == true;
+      allow list: if isSignedIn() && resource.data.isPublic == true;
+      allow create: if isVerified()
+        && isValidSlug(channelId)
+        && isValidChannel(incoming())
+        && incoming().channelId == channelId
+        && incoming().createdBy == request.auth.uid
+        && incoming().isPublic == true
+        && incoming().createdAt == request.time;
+      allow update: if isVerified()
+        && isValidSlug(channelId)
+        && isValidChannel(incoming())
+        && existing().createdBy == request.auth.uid
+        && incoming().createdBy == existing().createdBy
+        && incoming().channelId == existing().channelId
+        && incoming().createdAt == existing().createdAt
+        && incoming().isPublic == true
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'topic']);
+      allow delete: if false;
+
+      // Real-time public text messages
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && isValidSlug(channelId) && isValidId(messageId) && resource.data.isPublic == true;
+        allow list: if isSignedIn() && isValidSlug(channelId) && resource.data.channelId == channelId && resource.data.isPublic == true;
+        allow create: if isVerified()
+          && isValidSlug(channelId)
+          && isValidId(messageId)
+          && isValidMessage(incoming())
+          && incoming().channelId == channelId
+          && incoming().senderId == request.auth.uid
+          && incoming().isPublic == true
+          && incoming().isEdited == false
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && channelExists(channelId);
+        allow update: if isVerified()
+          && isValidSlug(channelId)
+          && isValidId(messageId)
+          && isValidMessage(incoming())
+          && existing().senderId == request.auth.uid
+          && incoming().senderId == existing().senderId
+          && incoming().channelId == existing().channelId
+          && incoming().createdAt == existing().createdAt
+          && incoming().isPublic == true
+          && incoming().isEdited == true
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'isEdited', 'updatedAt']);
+        allow delete: if isVerified()
+          && isValidSlug(channelId)
+          && isValidId(messageId)
+          && existing().senderId == request.auth.uid;
+      }
+
+      // Live VoIP voice room participants
+      match /voiceParticipants/{participantId} {
+        allow get: if isSignedIn() && isValidSlug(channelId) && isValidId(participantId) && resource.data.isActive == true;
+        allow list: if isSignedIn() && isValidSlug(channelId) && resource.data.channelId == channelId && resource.data.isActive == true;
+        allow create: if isVerified()
+          && isValidSlug(channelId)
+          && isValidId(participantId)
+          && participantId == request.auth.uid
+          && isValidVoiceParticipant(incoming())
+          && incoming().participantId == request.auth.uid
+          && incoming().channelId == channelId
+          && incoming().isActive == true
+          && incoming().joinedAt == request.time
+          && incoming().lastSeenAt == request.time
+          && channelExists(channelId);
+        allow update: if isVerified()
+          && isValidSlug(channelId)
+          && isValidId(participantId)
+          && participantId == request.auth.uid
+          && isValidVoiceParticipant(incoming())
+          && existing().participantId == request.auth.uid
+          && incoming().participantId == existing().participantId
+          && incoming().channelId == existing().channelId
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().lastSeenAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'isMuted', 'isDeafened', 'isActive', 'lastSeenAt']);
+        allow delete: if isVerified()
+          && isValidSlug(channelId)
+          && isValidId(participantId)
+          && existing().participantId == request.auth.uid;
+      }
+
+      // Point-to-point WebRTC SDP & ICE signaling envelopes
+      match /signals/{signalId} {
+        allow get: if isSignedIn()
+          && isValidSlug(channelId)
+          && isValidId(signalId)
+          && (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+        allow list: if isSignedIn()
+          && isValidSlug(channelId)
+          && resource.data.channelId == channelId
+          && resource.data.toUid == request.auth.uid;
+        allow create: if isVerified()
+          && isValidSlug(channelId)
+          && isValidId(signalId)
+          && isValidVoiceSignal(incoming())
+          && incoming().channelId == channelId
+          && incoming().fromUid == request.auth.uid
+          && incoming().toUid != request.auth.uid
+          && incoming().createdAt == request.time
+          && channelExists(channelId);
+        allow update: if false;
+        allow delete: if isVerified()
+          && isValidSlug(channelId)
+          && isValidId(signalId)
+          && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid);
+      }
+    }
+  }
+}

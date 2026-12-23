@@ -1,0 +1,6 @@
+{
+  "name": "Openline",
+  "description": "A static-host-ready public messaging app with real-time text channels and WebRTC VoIP voice rooms.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
